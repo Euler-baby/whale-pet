@@ -5,6 +5,9 @@
 # electron 44 不再有 postinstall，二进制在首次 require 时懒下载（install.js）。
 # electron-winstaller 属 Squirrel 打包链，本项目用 NSIS/portable，禁止其脚本。
 nodeLinker: hoisted
+# Codex/host may resolve pnpm through different Node paths although lockfile and node_modules are valid.
+# Never let `pnpm <script>` start an implicit interactive reinstall before the isolated runner can execute.
+verifyDepsBeforeRun: false
 allowBuilds:
   electron: false
   esbuild: true

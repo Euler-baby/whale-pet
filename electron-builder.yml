@@ -15,6 +15,15 @@ files:
 extraResources:
   - from: assets
     to: assets
+    # A3 的 base-frames 是构建输入（alpha 由 build:masks 生成），运行期只需要 alpha/manifest。
+    filter:
+      - '**/*'
+      - '!hit-masks/base-frames/**'
+  # 0.4.3 A1 原生鼠标按键 helper（scripts/build-native-helper.ps1 生成）。
+  # 打包前必须先构建 native/mouse-state/bin/mouse-state.exe；main 运行时复制到
+  # %LOCALAPPDATA% Medium 目录后再启动（不从安装目录直接启动）。
+  - from: native/mouse-state/bin/mouse-state.exe
+    to: native/mouse-state.exe
 asar: true
 win:
   icon: build/icon.ico

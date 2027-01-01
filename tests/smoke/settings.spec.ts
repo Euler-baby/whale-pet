@@ -1,7 +1,7 @@
 /**
- * 设置窗冒烟（契约 2.0；0.4.0 自定义默认提醒）
+ * 设置窗冒烟（契约 3.0；0.4.0 自定义默认提醒）
  *
- * 覆盖：真实托盘入口/单例、自启与广播、设置窗 sender 权限（4 invoke，拒绝其余 27 项）、
+ * 覆盖：真实托盘入口/单例、自启与广播、设置窗 sender 权限（4 invoke，拒绝其余 36 项）、
  * 「默认提醒时间」预设 5/15/30/60 + 自定义 1–1440 校验/保存/持久化、「HUD 显示范围」下拉、
  * 旧 settings.json 缺 version/新字段启动回退默认且未知字段保留、首次保存写 version=1。
  *
@@ -16,6 +16,7 @@ import { join, resolve } from 'node:path'
 
 import type { PetApi } from '../../src/shared/ipc'
 import { expect, test } from './fixtures'
+import { prepareTaskIsolation } from './task-isolation'
 
 const MAIN_ENTRY = resolve(__dirname, '../../out/main/index.js')
 
@@ -26,6 +27,7 @@ function isolatedEnv(profile: string): Record<string, string> {
   }
   env['APPDATA'] = profile
   env['LOCALAPPDATA'] = profile
+  env['WHALE_050_DATA_ROOT'] = prepareTaskIsolation(profile)
   delete env['ELECTRON_RUN_AS_NODE']
   delete env['ELECTRON_RENDERER_URL']
   delete env['WHALE_PET_HIT_TRACE']
@@ -65,6 +67,124 @@ async function openSettings(app: ElectronApplication): Promise<Page> {
   await expect(page.getByRole('checkbox').first()).toBeDisabled()
   return page
 }
+
+test('0.5.2 本地备份、预检及恢复新目录，保留当前数据', async ({ petApp, petPage }) => {
+  const parent = await mkdtemp(
+    join(resolve(__dirname, '../../spike-output/0.5.0-data'), 'backup-smoke-'),
+  )
+  try {
+    await captureTray(petApp, petPage)
+    await petPage.evaluate(async () => {
+      const pet = (globalThis as unknown as { pet: PetApi }).pet
+      await pet.createTask({
+        title: '备份测试任务',
+        category: 'study',
+        clientRequestId: crypto.randomUUID(),
+        addToToday: true,
+      })
+      await pet.updateSettings({ hudScope: 'today' })
+    })
+    const openedTasks = petApp.waitForEvent('window')
+    await petPage.evaluate(() => (globalThis as unknown as { pet: PetApi }).pet.openTasks())
+    const focusWindow = await openedTasks
+    await focusWindow.getByRole('tab', { name: '专注', exact: true }).click()
+    await focusWindow.getByRole('button', { name: '开始专注' }).click()
+    await expect(focusWindow.getByRole('button', { name: '暂停' })).toBeVisible()
+    const settings = await openSettings(petApp)
+    const selectDirectory = async (path: string | null) =>
+      petApp.evaluate(({ dialog }, destination) => {
+        dialog.showOpenDialog = async () => ({
+          canceled: destination === null,
+          filePaths: destination === null ? [] : [destination],
+        })
+      }, path)
+    await selectDirectory(null)
+    await settings.getByRole('button', { name: '创建备份' }).click()
+    await expect(settings.getByRole('button', { name: '创建备份' })).toBeEnabled()
+    expect(await readdir(parent)).toEqual([])
+
+    await selectDirectory(parent)
+    await settings.getByRole('button', { name: '创建备份' }).click()
+    await expect(settings.getByText('备份成功', { exact: true })).toBeVisible()
+    const backup = await settings.locator('.backup-path').innerText()
+    await expect(settings.locator('.backup-details')).toContainText('版本 0.6.0')
+    const sourceRoot = await petApp.evaluate(() => process.env['WHALE_050_DATA_ROOT'])
+    if (!sourceRoot) throw new Error('缺少隔离任务根')
+    const source = await readFile(join(sourceRoot, 'tasks.json'))
+    expect(await readFile(join(backup, 'tasks-v4', 'tasks.json'))).toEqual(source)
+    await selectDirectory(backup)
+    await settings.getByRole('button', { name: '选择备份恢复' }).click()
+    await expect(settings.getByText('备份校验通过')).toBeVisible()
+    await settings.getByRole('button', { name: '取消', exact: true }).click()
+    await expect(settings.getByText('备份校验通过')).toHaveCount(0)
+    expect(await readdir(parent)).toHaveLength(1)
+    await settings.getByRole('button', { name: '选择备份恢复' }).click()
+    await expect(settings.getByText('备份校验通过')).toBeVisible()
+    await selectDirectory(parent)
+    await settings.getByRole('button', { name: '确认恢复到新目录' }).click()
+    await expect(settings.getByText('恢复目录已生成')).toBeVisible()
+    const restored = await settings.locator('.backup-path').innerText()
+    expect(await readFile(join(restored, 'data', 'tasks-v4', 'tasks.json'))).toEqual(source)
+    expect(await readFile(join(sourceRoot, 'tasks.json'))).toEqual(source)
+    expect(JSON.parse(await readFile(join(restored, 'data', 'focus.json'), 'utf8'))).toMatchObject({
+      phase: 'focusing',
+      version: 1,
+    })
+    expect(await readFile(join(restored, 'data', 'settings.json'), 'utf8')).toContain('"today"')
+    if (process.env['WHALE_CAPTURE_052'] === '1') {
+      await settings.screenshot({
+        path: resolve(__dirname, '../../docs/validation/0.5.2/backup-restore.png'),
+        fullPage: true,
+      })
+    }
+    // Direct IPC preflight token is single-use, including cancelled targets.
+    await selectDirectory(backup)
+    const inspected = await settings.evaluate(() =>
+      (globalThis as unknown as { pet: PetApi }).pet.inspectBackup(),
+    )
+    expect(inspected.status).toBe('ok')
+    if (inspected.status !== 'ok') throw new Error('预检失败')
+    await selectDirectory(null)
+    const token = inspected.token
+    expect(
+      await settings.evaluate(
+        (value) => (globalThis as unknown as { pet: PetApi }).pet.restoreBackupNew(value),
+        token,
+      ),
+    ).toEqual({ status: 'cancelled' })
+    const reused = await settings.evaluate(async (value) => {
+      try {
+        await (globalThis as unknown as { pet: PetApi }).pet.restoreBackupNew(value)
+        return ''
+      } catch (error) {
+        return String(error)
+      }
+    }, token)
+    expect(reused).toContain('预检已失效')
+    await selectDirectory(backup)
+    const second = await settings.evaluate(() =>
+      (globalThis as unknown as { pet: PetApi }).pet.inspectBackup(),
+    )
+    if (second.status !== 'ok') throw new Error('预检失败')
+    expect(
+      await settings.evaluate(
+        (value) => (globalThis as unknown as { pet: PetApi }).pet.restoreBackupNew(value, true),
+        second.token,
+      ),
+    ).toEqual({ status: 'cancelled' })
+    const cancelledToken = await settings.evaluate(async (value) => {
+      try {
+        await (globalThis as unknown as { pet: PetApi }).pet.restoreBackupNew(value)
+        return ''
+      } catch (error) {
+        return String(error)
+      }
+    }, second.token)
+    expect(cancelledToken).toContain('预检已失效')
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
+})
 
 test('设置窗真实入口、单例和关闭重开保留设置', async ({ petApp, petPage }) => {
   await captureTray(petApp, petPage)
@@ -137,7 +257,7 @@ test('开发版自启入口禁用，设置广播仍同步到打开的设置页�
   }
 })
 
-test('设置角色允许4项invoke、拒绝其余27项且不影响宠物窗', async ({ petApp, petPage }) => {
+test('设置角色允许7项invoke、拒绝其余44项且不影响宠物窗', async ({ petApp, petPage }) => {
   await captureTray(petApp, petPage)
   const settings = await openSettings(petApp)
   const allowed = await settings.evaluate(async () => {
@@ -149,7 +269,7 @@ test('设置角色允许4项invoke、拒绝其余27项且不影响宠物窗', as
     return { version: bootstrap.ipcVersion, stored }
   })
   expect(allowed).toEqual({
-    version: '2.0.0',
+    version: '3.3.0',
     stored: {
       autostart: false,
       muted: true,
@@ -161,7 +281,17 @@ test('设置角色允许4项invoke、拒绝其余27项且不影响宠物窗', as
 
   const rejected = await settings.evaluate(async () => {
     const pet = (globalThis as unknown as { pet: PetApi }).pet
+    const { epoch, revision, sessionId, phaseId } = (await pet.bootstrap()).focus
+    const target = { epoch, revision, sessionId, phaseId }
     const calls = [
+      () => pet.getFocus(),
+      () => pet.startFocus(target),
+      () => pet.pauseFocus(target),
+      () => pet.resumeFocus(target),
+      () => pet.stopFocus(target),
+      () => pet.startBreak(target),
+      () =>
+        pet.updateFocusDurations({ ...target, durations: { focusMinutes: 20, breakMinutes: 5 } }),
       () => pet.setClickThrough(true),
       () => pet.getClickThrough(),
       () => pet.moveBy(10, 10),
@@ -171,19 +301,29 @@ test('设置角色允许4项invoke、拒绝其余27项且不影响宠物窗', as
       () => pet.setBubbleVisible(false),
       () => pet.setBubbleRegion(null),
       () => pet.listTasks({ scope: 'all' }),
-      () => pet.createTask({ title: '不应创建' }),
+      () =>
+        pet.createTask({
+          title: '不应创建',
+          clientRequestId: crypto.randomUUID(),
+          addToToday: false,
+        }),
       () => pet.updateTask({ id: 'not-allowed', patch: { title: '不应修改' } }),
       () => pet.toggleTask({ id: 'not-allowed' }),
       () => pet.deleteTask('not-allowed'),
       () => pet.restoreTask('not-allowed'),
       () => pet.setTaskArchived({ id: 'not-allowed', archived: true }),
       () => pet.getTaskStats(),
+      () => pet.setTaskToday({ id: 'not-allowed', selected: true }),
+      () => pet.logTask('not-allowed'),
+      () => pet.getJournalMonth('2026-11'),
+      () => pet.getJournalDay({ dayKey: '2026-11-05' }),
       () => pet.openTasks(),
       // 0.4：设置窗也不允许项目与独立打卡通道
       () => pet.listProjects(),
       () => pet.createProject({ name: '不应创建' }),
       () => pet.updateProject({ id: 'not-allowed', patch: { name: '不应修改' } }),
       () => pet.deleteProject('not-allowed'),
+      () => pet.reorderProjects([]),
       () => pet.listHabits(),
       () =>
         pet.createHabit({
@@ -194,6 +334,30 @@ test('设置角色允许4项invoke、拒绝其余27项且不影响宠物窗', as
       () => pet.deleteHabit('not-allowed'),
       () => pet.checkinHabit({ habitId: 'not-allowed', cycleKey: 'not-allowed' }),
       () => pet.listHabitHistory({ habitId: 'not-allowed' }),
+      // 0.4.3：拖拽会话通道仅 pet 窗口可用
+      () => pet.dragBegin({ clientGestureId: 'not-allowed' }),
+      () =>
+        pet.dragUpdate({
+          sessionId: 'not-allowed',
+          clientGestureId: 'not-allowed',
+          moveSeq: 1,
+          buttons: 1,
+        }),
+      () =>
+        pet.dragHeartbeat({
+          sessionId: 'not-allowed',
+          clientGestureId: 'not-allowed',
+          heartbeatSeq: 1,
+          buttons: 1,
+        }),
+      () => pet.dragEnd({ clientGestureId: 'not-allowed', reason: 'release' }),
+      // 0.4.3 A3：命中快照通道仅 pet 窗口可用
+      () =>
+        pet.sendHitMaskSnapshot({
+          generation: 'not-allowed',
+          seq: 1,
+          layers: [{ frameId: 'not-allowed', matrix: [1, 0, 0, 1, 0, 0], opacity: 1 }],
+        }),
     ]
     const outcomes: boolean[] = []
     for (const call of calls) {
@@ -206,7 +370,7 @@ test('设置角色允许4项invoke、拒绝其余27项且不影响宠物窗', as
     }
     return outcomes
   })
-  expect(rejected).toEqual(Array<boolean>(27).fill(true))
+  expect(rejected).toEqual(Array<boolean>(44).fill(true))
   await expect(petPage.locator('.pet-sprite')).toBeVisible()
 })
 
@@ -304,10 +468,14 @@ test('HUD 显示范围下拉：默认仅紧急、切「紧急 + 今日到期」�
   const settings = await openSettings(petApp)
   const scope = settings.getByRole('combobox', { name: 'HUD 显示范围' })
 
-  // 契约 1.9：默认仅紧急；两个选项
+  // 0.5.1：保留原两档，新增仅今日
   await expect(scope).toHaveValue('urgent')
-  await expect(scope.locator('option')).toHaveText(['仅紧急（默认）', '紧急 + 今日到期'])
-  await expect(settings.getByText('桌宠上常驻的紧急任务卡片范围；默认仅紧急')).toBeVisible()
+  await expect(scope.locator('option')).toHaveText([
+    '仅紧急（默认）',
+    '紧急 + 今日到期',
+    '仅已加入今日',
+  ])
+  await expect(settings.getByText('桌宠上常驻的任务卡片范围；默认仅紧急')).toBeVisible()
 
   await scope.selectOption('urgent-due')
   await expect(scope).toHaveValue('urgent-due')
@@ -346,6 +514,14 @@ test('HUD 显示范围下拉：默认仅紧急、切「紧急 + 今日到期」�
   await closed
   const reopened = await openSettings(petApp)
   await expect(reopened.getByRole('combobox', { name: 'HUD 显示范围' })).toHaveValue('urgent-due')
+  await reopened.getByRole('combobox', { name: 'HUD 显示范围' }).selectOption('today')
+  await expect
+    .poll(() =>
+      petPage.evaluate(
+        async () => (await (globalThis as unknown as { pet: PetApi }).pet.getSettings()).hudScope,
+      ),
+    )
+    .toBe('today')
 })
 
 baseTest('旧 settings.json 缺新字段启动回退默认，未知字段写回保留', async () => {

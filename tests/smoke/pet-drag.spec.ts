@@ -5,7 +5,10 @@
  * 断言窗口整窗落在目标屏幕内、底部能贴到 display.bounds 底边（若有任务栏则越过 workArea 底边）、
  * 顶部/左侧钳制、拖到屏幕底部后精灵仍可点击、`resetPosition` 回主屏工作区右下角。
  * 宿主人工项：任务栏遮挡/自动隐藏任务栏、点击穿透、多屏/DPI、拖拽手感与位置记忆重启，
- * 见 docs/qa-checklist §11。
+ * 见 docs/qa-checklist §12（0.4.3）。
+ *
+ * 0.4.3 起：本文件只验证旧 move-by 的钳制/边界（无会话时仍可用）；显式拖拽会话的
+ * 契约/安全拒绝见 drag-session.spec.ts，物理按下→松开必须宿主真机验证，不能用本文件冒充。
  *
  * 本机 DSH 沙箱内 Electron 无法启动（spawn EPERM），由宿主执行 `pnpm smoke`。
  */

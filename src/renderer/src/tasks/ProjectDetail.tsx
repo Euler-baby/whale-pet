@@ -29,7 +29,9 @@ interface ProjectDetailProps {
   onEditTask: (task: Task) => void
   onDeleteTask: (task: Task) => void
   onArchiveTask: (task: Task) => void
+  onLogTask: (task: Task) => void
   onRestoreTask: (task: Task) => void
+  onSetTodayTask: (task: Task, selected: boolean) => void
 }
 
 export default function ProjectDetail({
@@ -51,7 +53,9 @@ export default function ProjectDetail({
   onEditTask,
   onDeleteTask,
   onArchiveTask,
+  onLogTask,
   onRestoreTask,
+  onSetTodayTask,
 }: ProjectDetailProps) {
   const cannotDelete = totalTasks > 0
 
@@ -123,7 +127,9 @@ export default function ProjectDetail({
             onEdit={onEditTask}
             onDelete={onDeleteTask}
             onArchive={onArchiveTask}
+            onLog={onLogTask}
             onRestore={onRestoreTask}
+            onSetToday={onSetTodayTask}
           />
         )}
       </div>

@@ -45,7 +45,8 @@ export default function HudCard({ state, hudScope, now, onOpenTasks }: HudCardPr
 
   if (state.tasks.length === 0) return null
 
-  const title = hudScope === 'urgent-due' ? '紧急与今日到期' : '紧急任务'
+  const title =
+    hudScope === 'today' ? '今日任务' : hudScope === 'urgent-due' ? '紧急与今日到期' : '紧急任务'
   // 契约 1.9：main 已裁剪到最多 3 条；这里再兜底一次，防止 UI 越过“最多 3 条常驻”
   const shown = state.tasks.slice(0, 3)
   const remaining = state.total - shown.length
@@ -53,7 +54,12 @@ export default function HudCard({ state, hudScope, now, onOpenTasks }: HudCardPr
   const flashKey = `${state.total}-${state.queued}-${state.tasks.map((task) => task.id).join(',')}`
 
   return (
-    <section className="hud" role="region" aria-label="紧急任务 HUD" data-hud-scope={hudScope}>
+    <section
+      className="hud"
+      role="region"
+      aria-label={hudScope === 'today' ? '今日任务 HUD' : '紧急任务 HUD'}
+      data-hud-scope={hudScope}
+    >
       <span key={flashKey} className="hud__flash" aria-hidden="true" />
       <div className="hud__head">
         <p className="hud__title">
@@ -70,7 +76,7 @@ export default function HudCard({ state, hudScope, now, onOpenTasks }: HudCardPr
         </p>
       ) : null}
 
-      <ul className="hud__list" aria-label="紧急任务列表">
+      <ul className="hud__list" aria-label={hudScope === 'today' ? '今日任务列表' : '紧急任务列表'}>
         {shown.map((task) => {
           const level = countdownLevel(task.dueAt, now)
           const classes = [

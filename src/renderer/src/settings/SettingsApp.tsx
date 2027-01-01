@@ -10,6 +10,9 @@ import { useCallback, useEffect, useState } from 'react'
 
 import type { Bootstrap, HudScope, ReminderLeadMin, Settings, SettingsPatch } from '@shared/types'
 
+import { assertCompatibleBootstrap } from '../ipc-compat'
+import BackupPanel from './BackupPanel'
+
 type LoadState =
   | { phase: 'loading' }
   | { phase: 'ready'; bootstrap: Bootstrap }
@@ -28,10 +31,11 @@ function isReminderLeadMin(value: number): value is ReminderLeadMin {
   return (REMINDER_LEAD_OPTIONS as readonly number[]).includes(value)
 }
 
-/** HUD 显示范围（契约 1.9）：仅紧急（默认）/ 紧急+今日到期 */
+/** HUD 显示范围：仅紧急（默认）/ 紧急+今日到期 / 仅已加入今日 */
 const HUD_SCOPE_OPTIONS: readonly { value: HudScope; label: string }[] = [
   { value: 'urgent', label: '仅紧急（默认）' },
   { value: 'urgent-due', label: '紧急 + 今日到期' },
+  { value: 'today', label: '仅已加入今日' },
 ]
 
 function isHudScope(value: string): value is HudScope {
@@ -71,6 +75,7 @@ export default function SettingsApp() {
     }
     pet
       .bootstrap()
+      .then(assertCompatibleBootstrap)
       .then((bootstrap) => {
         if (cancelled) return
         setSettings(normalizeSettings(bootstrap.settings))
@@ -287,7 +292,7 @@ export default function SettingsApp() {
         <label className="row">
           <span className="row__text">
             <strong>HUD 显示范围</strong>
-            <small>桌宠上常驻的紧急任务卡片范围；默认仅紧急</small>
+            <small>桌宠上常驻的任务卡片范围；默认仅紧急</small>
           </span>
           <select
             className="select"
@@ -326,6 +331,8 @@ export default function SettingsApp() {
           </span>
         </div>
       </section>
+
+      <BackupPanel disabled={busy || load.phase !== 'ready'} />
 
       <footer>
         <span className="meta">{notice ?? `契约 ${version}`}</span>

@@ -4,31 +4,47 @@
  * 启动顺序：
  * 1. `app.whenReady` 之前拿单实例锁，失败直接退出
  * 2. ready 后 setAppUserModelId（必须等于 electron-builder appId）
- * 3. 注入 screen → 创建透明置顶窗 → 先初始化任务存储（v2→v3 迁移/备份）
+ * 3. 注入 screen → 校验/创建 0.5 独立 v4 数据根 → 创建透明置顶窗并初始化任务存储
  *    → 再初始化设置存储 → 注册 IPC → 托盘 → 到期提醒
  * 4. 退出：标记 quitting（允许窗口真正关闭）→ 保存位置 / flush 设置与任务 / 销毁托盘
  *
- * 0.4.0：tasks.json v3（迁移先备份原始 v2/settings，失败保护原文件）；任务提醒升级为
- * soon/due 两阶段消费 + 任务级/全局自定义提前量；独立 habit 打卡只推送 habits-changed。
- * 顺序要点：task store 必须先于 settings store 创建——迁移需要读取 settings 原始字节做备份，
- * 而 settings store 的坏文件回退会重命名原件（docs/35 §5.1）。
+ * 0.5.0：开发/验收只接受带严格标记的显式数据根；打包版无显式配置时只创建当前
+ * userData/tasks-v4，不读取、迁移、重置或删除旧版 userData/tasks.json。
  */
-import { app, globalShortcut, screen } from 'electron'
-import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { app, dialog, globalShortcut, screen, powerMonitor } from 'electron'
+import { existsSync, mkdirSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
+import packageMetadata from '../../package.json'
 
 import { IPC } from '@shared/ipc-channels'
+import { isDndActive } from '@shared/rules'
+import { TASK_DND_START, TASK_DND_END } from '@shared/tasks'
 import type { PetEvent } from '@shared/types'
 
 import { registerIpcHandlers } from './ipc'
 import { applyAutostart } from './platform/autostart'
 import { setScreenApi } from './platform/display'
+import {
+  prepareNativeMouseHelper,
+  resolveNativeMouseHelperSource,
+} from './platform/native-mouse-helper'
 import { resolvePortableUserDataPath } from './platform/runtime-paths'
 import { acquireSingleInstanceLock, installSecondInstanceHandler } from './platform/single-instance'
+import { createFocusTimer } from './services/focus-timer'
+import { createFocusStore } from './services/focus-store'
+import { createFocusNotice } from './services/focus-notice'
+import { createDataBackup } from './services/data-backup'
 import { createSettingsStore } from './services/settings-store'
+import {
+  resolveTaskDataIsolation,
+  resolveTaskDataApprovedRoot,
+  TASK_DATA_APPROVED_ROOT_ENV,
+  TASK_DATA_ISOLATION_ENV,
+  TaskDataIsolationError,
+} from './services/task-data-isolation'
 import { createTaskHud } from './services/task-hud'
 import { createTaskReminder } from './services/task-reminder'
-import { createTaskStore } from './services/task-store'
+import { createTaskStoreV4 } from './services/task-store-v4'
 import { createTray, destroyTray, refreshTrayTooltip } from './tray'
 import {
   createPetWindow,
@@ -38,7 +54,7 @@ import {
   setVisible,
 } from './windows/pet-window'
 import { createSettingsWindow } from './windows/settings-window'
-import { createTasksWindow } from './windows/tasks-window'
+import { createTasksWindow, getTasksWindow } from './windows/tasks-window'
 
 /** 必须与 electron-builder.yml 的 appId 一致 */
 const APP_USER_MODEL_ID = 'com.deepseek.whalepet'
@@ -48,6 +64,7 @@ const TASK_BUBBLE_DURATION_MS = 12_000
 
 /** 气泡 id 只需窗口内唯一（renderer 用它去重/关闭） */
 let bubbleSeq = 0
+let reminderUntil = 0
 
 function nextBubbleId(prefix: string): string {
   bubbleSeq += 1
@@ -82,6 +99,7 @@ function sendBubbleToPet(text: string): string | null {
     console.warn('[main] 气泡发送失败:', error)
     return null
   }
+  reminderUntil = performance.now() + TASK_BUBBLE_DURATION_MS
   return bubbleId
 }
 
@@ -106,22 +124,80 @@ function sendEventToPet(event: PetEvent): void {
   win.webContents.send(IPC.event, event)
 }
 
+/**
+ * 0.4.3 A1：把原生鼠标 helper 复制到 Medium 目录（%LOCALAPPDATA%）后再启动，
+ * 避免从 Low 工作区/安装目录直接运行。任何失败都返回 null（拖拽新会话 fail closed，
+ * 旧 move-by 保留）；不会回退到“无物理检查的拖拽”。
+ */
+function prepareNativeMouseHelperPath(): string | null {
+  try {
+    const source = resolveNativeMouseHelperSource({
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      appPath: app.getAppPath(),
+    })
+    if (source === null) {
+      console.error('[native-mouse] helper 源文件缺失：新拖拽会话 fail closed（旧 move-by 保留）')
+      return null
+    }
+    const mediumRoot = process.env['WHALE_NATIVE_HELPER_ROOT'] ?? process.env['LOCALAPPDATA']
+    if (!mediumRoot || !isAbsolute(mediumRoot)) {
+      console.error('[native-mouse] Medium 目录不可用：新拖拽会话 fail closed')
+      return null
+    }
+    const target = prepareNativeMouseHelper({ sourcePath: source, targetRoot: mediumRoot })
+    console.info('[native-mouse] helper 已复制到 Medium 目录并完成字节校验')
+    return target
+  } catch (error) {
+    console.error(
+      '[native-mouse] helper 准备失败：新拖拽会话 fail closed（旧 move-by 保留）:',
+      error,
+    )
+    return null
+  }
+}
+
+/** 0.4.3 A3：dev 用 appPath/assets，packaged 用 resources/assets；缺失时角色穿透（托盘重试）。 */
+function resolveHitMaskManifestPath(): string | null {
+  const candidates = app.isPackaged
+    ? [join(process.resourcesPath, 'assets', 'hit-masks', 'manifest.json')]
+    : [
+        join(app.getAppPath(), 'assets', 'hit-masks', 'manifest.json'),
+        join(process.cwd(), 'assets', 'hit-masks', 'manifest.json'),
+        // electron-vite/smoke 直接运行 out/main/index.js 时 appPath 可能不是仓库根。
+        join(__dirname, '../../assets', 'hit-masks', 'manifest.json'),
+      ]
+  const manifestPath = candidates.find((candidate) => existsSync(candidate))
+  if (manifestPath === undefined) {
+    console.error('[hit-mask] manifest 缺失（角色穿透，托盘可重试）')
+    return null
+  }
+  return manifestPath
+}
+
 function onReady(): void {
   app.setAppUserModelId(APP_USER_MODEL_ID)
 
   // display.ts 不直接 import electron：这里注入 screen，便于纯几何函数单测
   setScreenApi(screen)
-  createPetWindow({ initiallyVisible: !process.argv.includes('--hidden') })
-
   const userData = app.getPath('userData')
-  // 先建任务存储：v2→v3 迁移会在修改任何文件前备份 tasks/settings 原始字节
-  const tasks = createTaskStore({
-    filePath: join(userData, 'tasks.json'),
-    settingsFilePath: join(userData, 'settings.json'),
-    backupRoot: join(userData, 'backups'),
-    appVersion: app.getVersion(),
+  // 开发/验收保持显式门禁；打包版首次启动只在当前 userData 下创建独立 tasks-v4。
+  // 该步骤先于任务存储初始化，旧版 userData/tasks.json 永远不会成为候选源。
+  const isolated = resolveTaskDataIsolation({
+    isPackaged: app.isPackaged,
+    requestedRoot: process.env[TASK_DATA_ISOLATION_ENV],
+    approvedRoot: process.env[TASK_DATA_APPROVED_ROOT_ENV],
+    cwd: process.cwd(),
+    userDataRoot: userData,
   })
-  // 再建设置存储（读取允许缺 version；新写入 version=1；迁移本身不改 settings）
+  const tasks = createTaskStoreV4({ filePath: isolated.filePath })
+  createPetWindow({
+    initiallyVisible: !process.argv.includes('--hidden'),
+    nativeMouseHelperPath: prepareNativeMouseHelperPath(),
+    hitMaskManifestPath: resolveHitMaskManifestPath(),
+  })
+
+  // 设置仍沿用独立 settings.json；任务文件只使用上方通过门禁的隔离 v4 路径。
   const settings = createSettingsStore(join(userData, 'settings.json'))
   // 启动时对齐自启状态；dev/portable 下为 no-op（设置值仍保存）
   applyAutostart(settings.get().autostart)
@@ -151,7 +227,72 @@ function onReady(): void {
     bubbleDurationMs: TASK_BUBBLE_DURATION_MS,
   })
 
-  registerIpcHandlers({ settings, tasks, hud })
+  // Explicit test roots are synthetic and never fall back to a personal profile.
+  const focusRoot = process.env[TASK_DATA_ISOLATION_ENV] !== undefined ? isolated.root : userData
+  let nextNoticeCheck = 0
+  const notice = createFocusNotice({
+    visible: () => getPetWindow()?.isVisible() === true,
+    priorityBusy: () => {
+      if (performance.now() < reminderUntil) return true
+      const urgent = hud.getState(Date.now())
+      return urgent.total > 0 || urgent.queued > 0
+    },
+    send: (text, durationMs) => {
+      const win = getPetWindow()
+      if (!win || win.webContents.isDestroyed() || win.webContents.isLoadingMainFrame())
+        return false
+      try {
+        win.webContents.send(IPC.event, {
+          type: 'bubble',
+          bubble: {
+            source: 'focus',
+            id: nextBubbleId('focus'),
+            text,
+            createdAt: Date.now(),
+            durationMs,
+          },
+        } satisfies PetEvent)
+        return true
+      } catch {
+        return false
+      }
+    },
+  })
+  const focus = createFocusTimer(createFocusStore(focusRoot), (state, completed) => {
+    const now = performance.now()
+    notice.change(state, completed, now)
+    if (completed) {
+      if (isDndActive(Date.now(), { enabled: true, start: TASK_DND_START, end: TASK_DND_END }))
+        notice.cancel()
+      nextNoticeCheck = now + 250
+    }
+    for (const win of [getPetWindow(), getTasksWindow()]) {
+      if (!win || win.webContents.isDestroyed()) continue
+      try {
+        win.webContents.send(IPC.event, { type: 'focus', focus: state } satisfies PetEvent)
+      } catch (error) {
+        console.warn('[focus] 发送失败，回焦时重新同步', error)
+      }
+    }
+  })
+  const backup = createDataBackup({
+    focusRoot,
+    taskData: isolated,
+    userData,
+    appVersion: packageMetadata.version,
+    ...(process.env[TASK_DATA_ISOLATION_ENV] !== undefined || !app.isPackaged
+      ? {
+          approvedRoot: resolveTaskDataApprovedRoot(
+            process.env[TASK_DATA_APPROVED_ROOT_ENV],
+            process.cwd(),
+          ),
+        }
+      : {}),
+    getTasks: () => tasks.getData(),
+    getSettings: () => settings.get(),
+    getSettingsError: () => settings.getLoadError(),
+  })
+  registerIpcHandlers({ settings, tasks, hud, backup, focus })
   createTray({
     settings,
     openSettings: createSettingsWindow,
@@ -176,6 +317,21 @@ function onReady(): void {
     },
   })
   reminder.start()
+  // Defer a completion by one turn so a simultaneous task reminder can claim the bubble.
+  const focusLoop = setInterval(() => {
+    try {
+      const now = performance.now()
+      if (now >= nextNoticeCheck) {
+        notice.tick(now, Date.now())
+        nextNoticeCheck = now + 1000
+      }
+      if (focus.needsTick()) focus.tick()
+    } catch (error) {
+      notice.cancel()
+      console.warn('[focus] 专注状态检查失败', error)
+    }
+  }, 250)
+  powerMonitor.on('suspend', focus.interrupt)
 
   // 全局快捷键 Ctrl+Alt+T：打开任务清单（被占用/不支持时静默忽略）
   try {
@@ -193,6 +349,9 @@ function onReady(): void {
   })
 
   app.on('before-quit', () => {
+    clearInterval(focusLoop)
+    powerMonitor.off('suspend', focus.interrupt)
+    focus.interrupt()
     reminder.stop()
     // 设置文件损坏/不可写时 flush 按保护语义抛错：退出路径只记录，不阻止退出、不覆盖原文件
     try {
@@ -229,6 +388,17 @@ function main(): void {
     .then(onReady)
     .catch((error: unknown) => {
       console.error('[main] 启动失败:', error)
+      if (app.isPackaged) {
+        const detail =
+          error instanceof TaskDataIsolationError
+            ? `${error.message}\n\n程序已停止启动，没有读取或修改旧版任务数据。\n错误代码：${error.code}`
+            : '程序初始化失败，已安全停止。旧版任务数据不会被迁移或删除。'
+        try {
+          dialog.showErrorBox('鲸鱼娘启动失败', detail)
+        } catch (dialogError) {
+          console.error('[main] 无法显示启动错误对话框:', dialogError)
+        }
+      }
       app.quit()
     })
 }

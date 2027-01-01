@@ -6,11 +6,18 @@
  * dependencies，产物会出现 `require("zod")` → preload 加载失败、`window.pet` 不注入）。
  * 因此通道常量放在本文件，preload 只引这里；`ipc.ts` 负责 zod/类型，仅 main 与 renderer 类型层使用。
  *
- * v1 通道 = **31 个 invoke + 1 个推送通道**（0.4.0 契约 2.0：删除旧 tasks:checkin，
- * 新增 tasks:set-archived 与 6 个 habits 通道）。学习闭环其余部分仍在 P2 文档中。
+ * 当前通道 = **51 个 invoke + 1 个推送通道**（0.6.0 增加 7 项专注通道，0.5.2 增加备份，0.5.1 增加项目排序）；历史 40 invoke（0.5.0 契约 3.0：追加任务今日/日志与日志查询×2；
+ * 2.1：追加 4 个 drag 通道；0.4.0 契约 2.0：删除旧 tasks:checkin，新增 tasks:set-archived 与 6 个 habits 通道）。
  */
 export const IPC = {
   // app
+  focusGet: 'pet:focus:get',
+  focusStart: 'pet:focus:start',
+  focusPause: 'pet:focus:pause',
+  focusResume: 'pet:focus:resume',
+  focusStop: 'pet:focus:stop',
+  focusStartBreak: 'pet:focus:start-break',
+  focusUpdateDurations: 'pet:focus:update-durations',
   appBootstrap: 'pet:app:bootstrap',
   // 窗口
   windowSetClickThrough: 'pet:window:set-click-through',
@@ -24,9 +31,19 @@ export const IPC = {
   windowSetBubbleVisible: 'pet:window:set-bubble-visible',
   // v1.2（minor）：气泡实际矩形 → 精确命中区域（替代固定 300×140 近似）
   windowSetBubbleRegion: 'pet:window:set-bubble-region',
+  // 2.1（0.4.3 minor）：显式拖拽会话（仅 pet 窗口；位置由 main 读 DIP）
+  windowDragBegin: 'pet:window:drag-begin',
+  windowDragUpdate: 'pet:window:drag-update',
+  windowDragHeartbeat: 'pet:window:drag-heartbeat',
+  windowDragEnd: 'pet:window:drag-end',
+  // 2.2（0.4.3 A3 minor）：角色透明命中快照（仅 pet；renderer 帧/矩阵，不传图片）
+  windowHitMaskSnapshot: 'pet:window:hit-mask-snapshot',
   // 设置
   settingsGet: 'pet:settings:get',
   settingsUpdate: 'pet:settings:update',
+  backupCreate: 'pet:backup:create',
+  backupInspect: 'pet:backup:inspect',
+  backupRestoreNew: 'pet:backup:restore-new',
   // 任务清单（v1.5 minor；自用 MVP）
   tasksList: 'pet:tasks:list',
   tasksCreate: 'pet:tasks:create',
@@ -38,6 +55,11 @@ export const IPC = {
   tasksOpen: 'pet:tasks:open',
   // 0.4（major 2.0）：任务搁置/恢复
   tasksSetArchived: 'pet:tasks:set-archived',
+  // 0.5.0（major 3.0）：手动今日、不可恢复日志归档与只读日历日志
+  tasksSetToday: 'pet:tasks:set-today',
+  tasksLog: 'pet:tasks:log',
+  journalMonth: 'pet:journal:month',
+  journalDay: 'pet:journal:day',
   // 0.4（major 2.0）：独立打卡（无旧 checkin 历史通道）
   habitsList: 'pet:habits:list',
   habitsCreate: 'pet:habits:create',
@@ -50,6 +72,7 @@ export const IPC = {
   projectsCreate: 'pet:projects:create',
   projectsUpdate: 'pet:projects:update',
   projectsDelete: 'pet:projects:delete',
+  projectsReorder: 'pet:projects:reorder',
   // main → renderer 推送（唯一事件通道）
   event: 'pet:event',
 } as const

@@ -212,3 +212,46 @@ footer {
     gap: 8px;
   }
 }
+.backup-card,
+.backup-details,
+.backup-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.backup-card {
+  padding: 12px 14px;
+}
+
+.backup-card strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.backup-card small {
+  color: #6a7899;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.backup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.backup-preview {
+  padding: 8px;
+  border: 1px solid #b8d6c7;
+  border-radius: 6px;
+  background: #f3fbf6;
+}
+
+.backup-path {
+  font-size: 12px;
+  user-select: text;
+  overflow-wrap: anywhere;
+}

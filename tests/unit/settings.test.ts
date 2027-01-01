@@ -135,8 +135,8 @@ describe('parseSettingsFile', () => {
     }
   })
 
-  it('hudScope 两档合法值都能读取', () => {
-    for (const scope of ['urgent', 'urgent-due'] as const) {
+  it('hudScope 三档合法值都能读取', () => {
+    for (const scope of ['urgent', 'urgent-due', 'today'] as const) {
       const result = parseSettingsFile(
         JSON.stringify({ version: SETTINGS_FILE_VERSION, hudScope: scope }),
       )

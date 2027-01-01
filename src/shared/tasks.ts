@@ -17,6 +17,7 @@ import type {
   HabitHistoryPage,
   HabitSnapshot,
   HabitUpdateInput,
+  HudScope,
   Project,
   ProjectCreateInput,
   ProjectUpdateInput,
@@ -547,15 +548,14 @@ export function selectTaskList(
 
 /**
  * HUD 候选（仅未完成、未搁置）：
+ * - scope='today'：v4 手动加入今日，跨日延续仍有效。
  * - scope='urgent'：importance==='urgent'
  * - scope='urgent-due'：紧急，或今天到期/已过期（dueAt < 今天业务日结束，含已过期）
  */
-export function isHudCandidate(
-  task: Task,
-  scope: 'urgent' | 'urgent-due',
-  now: Timestamp,
-): boolean {
+export function isHudCandidate(task: Task, scope: HudScope, now: Timestamp): boolean {
   if (task.status !== 'todo' || task.archivedAt !== null) return false
+  if (scope === 'today')
+    return 'todaySelectedAt' in task && typeof task.todaySelectedAt === 'number'
   if (task.importance === 'urgent') return true
   if (scope === 'urgent') return false
   if (task.dueAt === null) return false
@@ -569,7 +569,7 @@ export function isHudCandidate(
 export function selectHudTasks(
   tasks: readonly Task[],
   projects: readonly Project[],
-  scope: 'urgent' | 'urgent-due',
+  scope: HudScope,
   now: Timestamp,
   maxShown: number = HUD_MAX_SHOWN,
 ): { tasks: import('./types').HudTask[]; total: number } {

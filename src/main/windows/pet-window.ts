@@ -10,12 +10,24 @@
  */
 import { join } from 'node:path'
 
-import { app, BrowserWindow, Menu } from 'electron'
+import { app, BrowserWindow, Menu, screen } from 'electron'
 
 import { IPC } from '@shared/ipc-channels'
 import { PET_WINDOW_SIZE } from '@shared/pet-layout'
 import type { PetRect } from '@shared/pet-layout'
-import type { PetEvent, WindowPlacement } from '@shared/types'
+import type {
+  DragBeginResult,
+  DragEndInput,
+  DragEndResult,
+  DragHeartbeatInput,
+  DragHeartbeatResult,
+  DragUpdateInput,
+  DragUpdateResult,
+  HitMaskSnapshotInput,
+  HitMaskSnapshotResult,
+  PetEvent,
+  WindowPlacement,
+} from '@shared/types'
 
 import {
   clampToDisplayArea,
@@ -27,10 +39,18 @@ import {
   saveWindowPlacement,
 } from '../platform/display'
 import type { PlacementStorage } from '../platform/display'
+import { createHitMaskRuntime } from '../platform/hit-mask'
+import type { HitMaskRuntime } from '../platform/hit-mask'
+import { createNativeMouseProbe } from '../platform/native-mouse-helper'
+import type { NativeMouseProbe, NativeMouseSample } from '../platform/native-mouse-helper'
+import { createDragSession } from '../services/drag-session'
+import type { DragSession } from '../services/drag-session'
 import {
   noteDragActivity,
+  refreshPointerHit,
   setBubbleRegion as setHitBubbleRegion,
   setBubbleVisible as setHitBubbleVisible,
+  setSessionHitLock,
   startPointerHitTest,
   stopPointerHitTest,
 } from './pointer-hit'
@@ -51,6 +71,82 @@ let placementStorage: PlacementStorage | null = null
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 /** ready-to-show 异步触发；隐藏启动与后续用户显示操作共用此意图。 */
 let visibleWhenReady = true
+/** 0.4.3 A1：显式拖拽会话 + 原生鼠标按键探针（helper 不可用时为 null，begin fail closed） */
+let dragSession: DragSession | null = null
+let nativeMouseProbe: NativeMouseProbe | null = null
+/** 0.4.3 A3：mask 运行时；null = 未提供 manifest → 角色穿透（托盘可重试） */
+let hitMaskRuntime: HitMaskRuntime | null = null
+/** 记录 manifest 路径，供托盘 retry 在首次加载失败后重建 runtime */
+let hitMaskManifestPath: string | null = null
+
+/** A3：启动加载 manifest；失败保留 runtime 以便 tray retry 重读，但角色穿透。 */
+function createHitMaskRuntimeForWindow(manifestPath: string | null): void {
+  hitMaskRuntime?.dispose()
+  hitMaskRuntime = null
+  hitMaskManifestPath = manifestPath
+  if (manifestPath === null) {
+    console.error('[hit-mask] 未提供 manifest 路径：角色命中 fail closed（穿透），托盘可重试')
+    return
+  }
+  const runtime = createHitMaskRuntime({ manifestPath })
+  hitMaskRuntime = runtime
+  const loaded = runtime.load()
+  if (loaded.ok) {
+    console.info(
+      `[hit-mask] 已加载 ${String(loaded.repository.frameOrder.length)} 帧 / ${String(
+        loaded.repository.totalAlphaBytes,
+      )} 字节 alpha`,
+    )
+  } else {
+    console.error(`[hit-mask] manifest 加载失败（${loaded.reason}）：角色穿透，托盘可重试`)
+  }
+}
+
+function disposeDragRuntime(): void {
+  dragSession?.cancel('renderer-gone')
+  dragSession = null
+  nativeMouseProbe?.stop()
+  nativeMouseProbe = null
+}
+
+/** helper 已复制到 Medium 目录的绝对路径；null = 不可用（新拖拽会话 fail closed） */
+function createDragRuntime(win: BrowserWindow, helperPath: string | null): void {
+  disposeDragRuntime()
+  if (helperPath === null) {
+    console.warn('[pet-window] 原生鼠标 helper 不可用，拖拽会话 fail closed（旧 move-by 保留）')
+  } else {
+    try {
+      nativeMouseProbe = createNativeMouseProbe(helperPath, {
+        onSample: () => {
+          dragSession?.tick()
+        },
+      })
+      if (process.env['WHALE_DRAG_TRACE'] === '1') {
+        console.info('[pet-window] 原生鼠标 helper 已启动:', helperPath)
+      }
+    } catch (error) {
+      nativeMouseProbe = null
+      console.error('[pet-window] 原生鼠标 helper 启动失败，拖拽会话 fail closed:', error)
+    }
+  }
+  dragSession = createDragSession({
+    now: Date.now,
+    cursor: () => screen.getCursorScreenPoint(),
+    windowBounds: () => win.getBounds(),
+    windowSize: () => ({ width: PET_WINDOW_SIZE.width, height: PET_WINDOW_SIZE.height }),
+    clamp: (position) => clampToDisplayArea(PET_WINDOW_SIZE, position),
+    move: (position) => {
+      win.setPosition(position.x, position.y)
+    },
+    savePlacement: () => {
+      savePlacementNow()
+    },
+    setHitLock: (locked) => {
+      setSessionHitLock(locked)
+    },
+    probe: nativeMouseProbe,
+  })
+}
 
 function getPlacementStorage(): PlacementStorage {
   if (placementStorage === null) {
@@ -215,7 +311,13 @@ function createBrowserWindow(): BrowserWindow {
 }
 
 /** 创建（或返回已存在的）桌宠主窗口。只在 app ready 后调用。 */
-export function createPetWindow(options: { initiallyVisible?: boolean } = {}): BrowserWindow {
+export function createPetWindow(
+  options: {
+    initiallyVisible?: boolean
+    nativeMouseHelperPath?: string | null
+    hitMaskManifestPath?: string | null
+  } = {},
+): BrowserWindow {
   const existing = getPetWindow()
   if (existing !== null) return existing
 
@@ -231,11 +333,22 @@ export function createPetWindow(options: { initiallyVisible?: boolean } = {}): B
   win.on('hide', sendVisibility)
   clickThrough = true
   win.setIgnoreMouseEvents(true, { forward: true })
-  // 命中轮询：命中精灵/可见气泡 → 关穿透；其余透明区 → 穿透（docs/05 §2.1）
-  startPointerHitTest(win, (ignore) => {
-    clickThrough = ignore
-    win.setIgnoreMouseEvents(ignore, { forward: true })
-  })
+  // 0.4.3：helper 已复制到 Medium 目录后才会传入路径；失败时 begin fail closed。
+  createDragRuntime(win, options.nativeMouseHelperPath ?? null)
+  // 0.4.3 A3：启动加载 manifest/alpha；失败或首快照未到时角色穿透，托盘可重试。
+  createHitMaskRuntimeForWindow(options.hitMaskManifestPath ?? null)
+  // 命中轮询：A1 session 锁 > 气泡/HUD 矩形 > 角色 alpha；其余透明区穿透。
+  startPointerHitTest(
+    win,
+    (ignore) => {
+      clickThrough = ignore
+      win.setIgnoreMouseEvents(ignore, { forward: true })
+    },
+    () => {
+      dragSession?.tick()
+    },
+    (cursor, contentBounds) => hitMaskRuntime?.isRoleHit(cursor, contentBounds) ?? false,
+  )
 
   // 恢复位置（M0：userData JSON；M2 接 pet_state.window_json，接口不变）
   const saved = loadWindowPlacement(getPlacementStorage())
@@ -271,6 +384,8 @@ export function createPetWindow(options: { initiallyVisible?: boolean } = {}): B
     if (visibleWhenReady) win.showInactive()
   })
   win.on('moved', () => {
+    // 拖拽会话期间不按 moved 防抖落盘：结束时会保存最后有效位置（docs/45 §4）。
+    if (dragSession?.isActive() === true) return
     schedulePlacementSave()
   })
   // 防御：外部意外 resize 时恢复 320×400（正常路径不会触发用户缩放）
@@ -282,7 +397,21 @@ export function createPetWindow(options: { initiallyVisible?: boolean } = {}): B
     )
     enforceContentSize(win)
   })
+  // 0.4.3：失焦/隐藏/销毁/renderer 崩溃都必须终止拖拽会话（释放命中锁与心跳）。
+  win.on('blur', () => {
+    dragSession?.cancel('blur')
+  })
+  win.on('hide', () => {
+    dragSession?.cancel('hidden')
+  })
+  win.webContents.on('render-process-gone', () => {
+    dragSession?.cancel('renderer-gone')
+  })
+  win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
+    if (isMainFrame) dragSession?.cancel('renderer-gone')
+  })
   win.on('close', (event) => {
+    dragSession?.cancel('hidden')
     savePlacementNow()
     if (quitting) return
     // v1：关窗 = 隐藏到托盘，不退出进程（退出只从托盘/右键菜单）
@@ -291,6 +420,9 @@ export function createPetWindow(options: { initiallyVisible?: boolean } = {}): B
     win.hide()
   })
   win.on('closed', () => {
+    disposeDragRuntime()
+    hitMaskRuntime?.dispose()
+    hitMaskRuntime = null
     stopPointerHitTest()
     cancelScheduledPlacementSave()
     petWindow = null
@@ -317,13 +449,110 @@ export function getClickThrough(): boolean {
 }
 
 /**
- * 按 DIP 位移并钳制到目标屏幕 display.bounds（拖拽用；0.4.2）。
+ * 0.4.3 A1：显式拖拽会话 API（仅 pet 窗口角色可经 IPC 调用）。
+ * begin 前强制刷新物理按键样本，避免上一次轮询仍为 up 时误拒绝起始。
+ */
+export async function beginDrag(clientGestureId: string): Promise<DragBeginResult> {
+  const session = dragSession
+  if (session === null) {
+    console.info('[drag] begin rejected: no session runtime')
+    return { accepted: false, sessionId: null, phase: 'ended', reason: 'helper-unavailable' }
+  }
+  if (session.isActive()) return session.begin(clientGestureId)
+  const probe = nativeMouseProbe
+  const before = probe?.read() ?? null
+  let refreshed: NativeMouseSample | null = null
+  if (probe !== null && !probe.failed()) {
+    refreshed = await probe.refresh()
+  }
+  const after = probe?.read() ?? null
+  const result = session.begin(clientGestureId)
+  if (process.env['WHALE_DRAG_TRACE'] === '1') {
+    console.info('[drag] begin probe', {
+      failed: probe?.failed() ?? null,
+      before,
+      refreshed,
+      after,
+      result,
+    })
+  }
+  return result
+}
+
+export function updateDrag(input: DragUpdateInput): DragUpdateResult {
+  if (dragSession === null) {
+    return { accepted: false, phase: 'ended', dragging: false, moveSeq: 0, reason: null }
+  }
+  return dragSession.update(input)
+}
+
+export function heartbeatDrag(input: DragHeartbeatInput): DragHeartbeatResult {
+  if (dragSession === null) {
+    return { accepted: false, phase: 'ended', reason: null }
+  }
+  return dragSession.heartbeat(input)
+}
+
+export function endDrag(input: DragEndInput): DragEndResult {
+  if (dragSession === null) {
+    return { ended: false, alreadyEnded: false, reason: input.reason }
+  }
+  return dragSession.end(input)
+}
+
+/** A3：renderer 快照 → mask runtime；无 runtime/非法层按冻结契约返回拒绝原因 */
+export function submitHitMaskSnapshot(input: HitMaskSnapshotInput): HitMaskSnapshotResult {
+  if (hitMaskRuntime === null) return { accepted: false, reason: 'mask-unavailable' }
+  return hitMaskRuntime.setSnapshot(input)
+}
+
+/**
+ * A3 托盘「重试角色交互」：
+ * 1) 先终止 A1 session（释放命中锁，避免两套逻辑反复切换）；
+ * 2) reload manifest + 清空快照；
+ * 3) 立即重算穿透（新快照到达前保持角色穿透）；
+ * 4) 通知 renderer 换 generation/清帧缓存重载并重发首快照。
+ */
+export function retryRoleInteraction(): void {
+  dragSession?.cancel('cancel')
+  const runtime = hitMaskRuntime ?? createDragHitMaskRuntime(hitMaskManifestPath)
+  const reloaded = runtime?.retry(true) ?? null
+  if (reloaded !== null && !reloaded.ok) {
+    console.warn(`[hit-mask] 托盘 retry 仍失败（${reloaded.reason}）：保持角色穿透`)
+  }
+  refreshPointerHit()
+  const win = getPetWindow()
+  if (win === null || win.webContents.isDestroyed()) return
+  try {
+    win.webContents.send(IPC.event, { type: 'hit-mask-retry' } satisfies PetEvent)
+  } catch (error) {
+    console.warn('[hit-mask] hit-mask-retry 发送失败:', error)
+  }
+}
+
+function createDragHitMaskRuntime(manifestPath: string | null): HitMaskRuntime | null {
+  if (manifestPath === null) return null
+  createHitMaskRuntimeForWindow(manifestPath)
+  return hitMaskRuntime
+}
+
+/** 旧 move-by 在拖拽会话存活期间必须拒绝（docs/45 §5） */
+export function isDragSessionActive(): boolean {
+  return dragSession?.isActive() === true
+}
+
+/**
+ * 按 DIP 位移并钳制到目标屏幕 display.bounds（拖拽用；0.4.2 旧路径/回退）。
  * - 用户确认可拖到屏幕最底部并覆盖任务栏，但至少整窗可见；
- * - 用窗口中心找最近屏幕，再按 display.bounds 钳制 x/y（不再用排除任务栏的 workArea）。
+ * - 用窗口中心找最近屏幕，再按 display.bounds 钳制 x/y（不再用排除任务栏的 workArea）；
+ * - 0.4.3 新会话存活期间拒绝旧增量路径，避免双路径叠加。
  */
 export function moveBy(dx: number, dy: number): void {
   const win = getPetWindow()
   if (win === null) return
+  if (dragSession?.isActive() === true) {
+    throw new Error('DRAG_SESSION_ACTIVE: 拖拽会话期间不允许旧 move-by')
+  }
   noteDragActivity()
   const bounds = win.getBounds()
   const target = clampToDisplayArea(PET_WINDOW_SIZE, { x: bounds.x + dx, y: bounds.y + dy })

@@ -25,6 +25,13 @@ function invoke<C extends IpcInvokeChannel>(
 }
 
 const api: PetApi = {
+  getFocus: () => invoke(IPC.focusGet),
+  startFocus: (input) => invoke(IPC.focusStart, input),
+  pauseFocus: (input) => invoke(IPC.focusPause, input),
+  resumeFocus: (input) => invoke(IPC.focusResume, input),
+  stopFocus: (input) => invoke(IPC.focusStop, input),
+  startBreak: (input) => invoke(IPC.focusStartBreak, input),
+  updateFocusDurations: (input) => invoke(IPC.focusUpdateDurations, input),
   bootstrap: () => invoke(IPC.appBootstrap),
 
   onEvent(listener) {
@@ -49,9 +56,22 @@ const api: PetApi = {
   setBubbleVisible: (visible) => invoke(IPC.windowSetBubbleVisible, { visible }),
   setBubbleRegion: (rect) => invoke(IPC.windowSetBubbleRegion, { rect }),
 
+  // 拖拽会话（0.4.3，契约 2.1）：坐标/阈值/物理按键全部由 main 决定，renderer 只发信号与序号
+  dragBegin: (input) => invoke(IPC.windowDragBegin, input),
+  dragUpdate: (input) => invoke(IPC.windowDragUpdate, input),
+  dragHeartbeat: (input) => invoke(IPC.windowDragHeartbeat, input),
+  dragEnd: (input) => invoke(IPC.windowDragEnd, input),
+
+  // 透明命中快照（0.4.3 契约 2.2）：只发 frameId/matrix/opacity，不传图片字节
+  sendHitMaskSnapshot: (input) => invoke(IPC.windowHitMaskSnapshot, input),
+
   // 设置
   getSettings: () => invoke(IPC.settingsGet),
   updateSettings: (patch) => invoke(IPC.settingsUpdate, { patch }),
+  createBackup: () => invoke(IPC.backupCreate),
+  inspectBackup: () => invoke(IPC.backupInspect),
+  restoreBackupNew: (token, cancel) =>
+    invoke(IPC.backupRestoreNew, cancel ? { token, cancel } : { token }),
 
   // 任务清单（v1.5）
   listTasks: (input) => invoke(IPC.tasksList, input),
@@ -63,12 +83,17 @@ const api: PetApi = {
   restoreTask: (id) => invoke(IPC.tasksRestore, { id }),
   openTasks: () => invoke(IPC.tasksOpen),
   setTaskArchived: (input) => invoke(IPC.tasksSetArchived, input),
+  setTaskToday: (input) => invoke(IPC.tasksSetToday, input),
+  logTask: (id) => invoke(IPC.tasksLog, { id }),
+  getJournalMonth: (monthKey) => invoke(IPC.journalMonth, { monthKey }),
+  getJournalDay: (input) => invoke(IPC.journalDay, input),
 
   // 项目（0.3.1b，契约 1.8）
   listProjects: () => invoke(IPC.projectsList),
   createProject: (input) => invoke(IPC.projectsCreate, input),
   updateProject: (input) => invoke(IPC.projectsUpdate, input),
   deleteProject: (id) => invoke(IPC.projectsDelete, { id }),
+  reorderProjects: (ids) => invoke(IPC.projectsReorder, { ids }),
 
   // 独立打卡（0.4.0，IPC 2.0）
   listHabits: () => invoke(IPC.habitsList),

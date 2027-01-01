@@ -1,0 +1,64 @@
+/*
+ * A3 受控帧精灵（0.4.3 隔离实现）
+ *
+ * Canvas 自己绘制状态微动效，因此禁用 global.css 中作用于 body/visual 的 CSS 动画，
+ * 保证「实际显示」与「发给 main 的矩阵快照」来自同一时钟；240×240 按钮本身保持静止。
+ */
+
+.controlled-pet .pet-sprite__body {
+  animation: none;
+}
+
+.controlled-pet .pet-sprite__visual {
+  animation: none !important;
+  transition: none;
+}
+
+.controlled-pet__visual {
+  position: relative;
+}
+
+.controlled-pet__canvas {
+  display: block;
+  width: 240px;
+  height: 240px;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+/*
+ * A3 同步诊断 overlay：WHALE_A3_DIAGNOSTIC 开启时才渲染。
+ * 绝对定位 + pointer-events:none，不改变 240×240 按钮尺寸、点击与拖拽。
+ */
+.controlled-pet--diagnostic {
+  position: relative;
+}
+
+.controlled-pet__diagnostic {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  z-index: 2;
+  display: block;
+  max-width: 232px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgb(8 14 22 / 72%);
+  color: #d7ffe2;
+  font-family: ui-monospace, Consolas, 'Cascadia Mono', monospace;
+  font-size: 10px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  user-select: none;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 28%);
+}
+
+.controlled-pet__diagnostic > span {
+  display: block;
+}
+
+.controlled-pet__diagnostic > span:nth-child(2) {
+  color: #b8d8ff;
+}

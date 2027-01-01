@@ -204,11 +204,11 @@ test('⑮ v2→v3 迁移：原字节备份、v3 丢弃旧打卡、任务/项目/
     const pet = await application.firstWindow()
     await expect(pet.locator('.pet-sprite')).toBeVisible()
 
-    // bootstrap：契约 2.0.0 + 旧 settings（缺 version/hudScope/custom）读取兼容
+    // bootstrap：契约 2.2.0 + 旧 settings（缺 version/hudScope/custom）读取兼容
     const bootstrap = await pet.evaluate(async () =>
       (globalThis as unknown as { pet: PetApi }).pet.bootstrap(),
     )
-    expect(bootstrap.ipcVersion).toBe('2.0.0')
+    expect(bootstrap.ipcVersion).toBe('2.2.0')
     expect(bootstrap.settings).toMatchObject({
       autostart: true,
       reminderLeadMin: 30,
@@ -411,7 +411,7 @@ test('⑰ 坏 v2 / 非法 v2 / 未知版本 / 非法 v3：保护原文件，不�
       const bootstrap = await pet.evaluate(async () =>
         (globalThis as unknown as { pet: PetApi }).pet.bootstrap(),
       )
-      expect(bootstrap.ipcVersion).toBe('2.0.0')
+      expect(bootstrap.ipcVersion).toBe('2.2.0')
 
       // 原文件字节不变、不产生迁移备份（绝不清空成空 v2/v3）
       expect(await readFile(join(profile, 'tasks.json'), 'utf8')).toBe(scenario.content)
@@ -421,7 +421,11 @@ test('⑰ 坏 v2 / 非法 v2 / 未知版本 / 非法 v3：保护原文件，不�
       const writeResult = await pet.evaluate(async () => {
         const api = (globalThis as unknown as { pet: PetApi }).pet
         try {
-          await api.createTask({ title: '保护态写入' })
+          await api.createTask({
+            title: '保护态写入',
+            clientRequestId: crypto.randomUUID(),
+            addToToday: false,
+          })
           return 'written'
         } catch (error) {
           return String(error)
@@ -460,7 +464,11 @@ test('⑱ 备份失败（backups 路径被文件占用）：停止迁移、原 v
     const writeResult = await pet.evaluate(async () => {
       const api = (globalThis as unknown as { pet: PetApi }).pet
       try {
-        await api.createTask({ title: '备份失败写入' })
+        await api.createTask({
+          title: '备份失败写入',
+          clientRequestId: crypto.randomUUID(),
+          addToToday: false,
+        })
         return 'written'
       } catch (error) {
         return String(error)
@@ -504,7 +512,11 @@ test('⑲ 新安装：无 tasks.json 不主动建文件；首次写盘为 v3(mig
       .toBe('missing')
 
     await pet.evaluate(() =>
-      (globalThis as unknown as { pet: PetApi }).pet.createTask({ title: '新装首条任务' }),
+      (globalThis as unknown as { pet: PetApi }).pet.createTask({
+        title: '新装首条任务',
+        clientRequestId: crypto.randomUUID(),
+        addToToday: false,
+      }),
     )
     const disk = await readJson(join(profile, 'tasks.json'))
     expect(disk['version']).toBe(3)

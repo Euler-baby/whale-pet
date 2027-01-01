@@ -19,6 +19,7 @@ import type { BrowserWindow } from 'electron'
 
 import { PET_HIT_RECTS, pointInRect } from '@shared/pet-layout'
 import type { PetRect } from '@shared/pet-layout'
+import type { Rect } from '@shared/types'
 
 /** 轮询间隔：30Hz；只在窗口可见时运行 */
 const POLL_INTERVAL_MS = 33
@@ -36,6 +37,24 @@ let bubbleRegion: PetRect | null = null
 let legacyBubbleVisible = false
 let draggingUntil = 0
 let lastIgnore: boolean | null = null
+/**
+ * 0.4.3 显式拖拽会话命中锁：pressed/dragging 期间强制可接收鼠标，替代
+ * 300ms 最近 moveBy 推断；结束立即释放并重算穿透。
+ */
+let sessionLocked = false
+/** 当前轮询窗口/回调（用于会话结束立即重算穿透） */
+let activeWin: BrowserWindow | null = null
+let activeSetter: ((ignore: boolean) => void) | null = null
+let activeOnTick: (() => void) | null = null
+let refreshQueued = false
+let inPoll = false
+/**
+ * A3 角色 alpha 命中提供者：main DIP 光标 + 内容区 bounds → 是否命中可见角色轮廓。
+ * null 时回退到旧的固定精灵矩形（只在未接入 A3 的调用方/测试路径出现）。
+ */
+let activeRoleHit: ((cursor: { x: number; y: number }, contentBounds: Rect) => boolean) | null =
+  null
+let roleHitErrorLogged = false
 
 function setIgnore(win: BrowserWindow, setter: (ignore: boolean) => void, ignore: boolean): void {
   if (win.isDestroyed()) return
@@ -44,10 +63,16 @@ function setIgnore(win: BrowserWindow, setter: (ignore: boolean) => void, ignore
   setter(ignore)
 }
 
-function poll(win: BrowserWindow, setter: (ignore: boolean) => void): void {
+function pollOnce(win: BrowserWindow, setter: (ignore: boolean) => void): void {
   if (win.isDestroyed() || !win.isVisible()) return
 
-  // 拖拽中：保持可点击，避免窗口移动期间 ignore 切换导致丢事件
+  // 0.4.3：显式拖拽会话期间锁定可接收鼠标（避免移动中切 ignore 丢 mouseup）。
+  if (sessionLocked) {
+    setIgnore(win, setter, false)
+    return
+  }
+
+  // 旧 moveBy 宽限期：保留旧增量拖拽/回退路径的行为
   if (Date.now() < draggingUntil) {
     setIgnore(win, setter, false)
     return
@@ -61,10 +86,26 @@ function poll(win: BrowserWindow, setter: (ignore: boolean) => void): void {
   // 单一外扩阈值（rect+2 DIP）：静态停在带内也只命中一次且保持，不会随状态来回翻转。
   // （docs/14：曾按 lastIgnore 切换 2/0，导致鼠标静止在 (39,120) 时逐 tick 交替。）
   const margin = HYSTERESIS_DIP
-  const spriteHit = pointInRect(px, py, PET_HIT_RECTS.sprite, margin)
+  // 旧固定精灵矩形仅作为未接 A3 时的 fallback；接入后角色命中由 alpha 决定，不回退大矩形。
+  const spriteFallbackHit =
+    activeRoleHit === null && pointInRect(px, py, PET_HIT_RECTS.sprite, margin)
   const bubbleRect = bubbleRegion ?? (legacyBubbleVisible ? PET_HIT_RECTS.bubble : null)
   const bubbleHit = bubbleRect !== null && pointInRect(px, py, bubbleRect, margin)
-  const ignore = !(spriteHit || bubbleHit)
+  let roleHit = false
+  if (activeRoleHit !== null) {
+    try {
+      roleHit = activeRoleHit(cursor, content) === true
+      roleHitErrorLogged = false
+    } catch (error) {
+      if (!roleHitErrorLogged) {
+        roleHitErrorLogged = true
+        console.error('[hit] 角色 alpha 命中异常（按穿透处理）:', error)
+      }
+      roleHit = false
+    }
+  }
+  // 判定顺序（docs/46 §6）：A1 session 锁已在上方返回；气泡/HUD 矩形与角色 alpha 任一命中即可接收。
+  const ignore = !(spriteFallbackHit || bubbleHit || roleHit)
 
   if (TRACE) {
     console.log(
@@ -76,8 +117,9 @@ function poll(win: BrowserWindow, setter: (ignore: boolean) => void): void {
         px,
         py,
         margin,
-        spriteHit,
+        spriteFallbackHit,
         bubbleHit,
+        roleHit,
         bubbleRegion,
         ignore,
       }),
@@ -87,11 +129,37 @@ function poll(win: BrowserWindow, setter: (ignore: boolean) => void): void {
   setIgnore(win, setter, ignore)
 }
 
-/** 创建/恢复轮询；重复调用会先停掉旧的（避免 dev 热重载叠加） */
-export function startPointerHitTest(win: BrowserWindow, setter: (ignore: boolean) => void): void {
+/** 轮询包装：记录是否在 poll 内，避免会话结束回调重入 poll。 */
+function poll(win: BrowserWindow, setter: (ignore: boolean) => void): void {
+  inPoll = true
+  try {
+    pollOnce(win, setter)
+  } finally {
+    inPoll = false
+  }
+}
+
+/**
+ * 创建/恢复轮询；重复调用会先停掉旧的（避免 dev 热重载叠加）。
+ * - onTick：拖拽会话心跳/物理检查
+ * - roleHit：A3 角色 alpha 命中（main 光标 DIP + 内容区 bounds）；不传则保留旧固定矩形 fallback
+ */
+export function startPointerHitTest(
+  win: BrowserWindow,
+  setter: (ignore: boolean) => void,
+  onTick?: () => void,
+  roleHit?: (cursor: { x: number; y: number }, contentBounds: Rect) => boolean,
+): void {
   stopPointerHitTest()
   lastIgnore = null
-  timer = setInterval(() => poll(win, setter), POLL_INTERVAL_MS)
+  activeWin = win
+  activeSetter = setter
+  activeOnTick = onTick ?? null
+  activeRoleHit = roleHit ?? null
+  timer = setInterval(() => {
+    activeOnTick?.()
+    poll(win, setter)
+  }, POLL_INTERVAL_MS)
   timer.unref?.()
   poll(win, setter)
 }
@@ -102,6 +170,49 @@ export function stopPointerHitTest(): void {
     timer = null
   }
   lastIgnore = null
+  sessionLocked = false
+  activeWin = null
+  activeSetter = null
+  activeOnTick = null
+  activeRoleHit = null
+  roleHitErrorLogged = false
+  refreshQueued = false
+}
+
+/** 请求下一轮立即重算穿透（会话结束/命中锁释放用；避免递归调用 poll） */
+function scheduleRefresh(): void {
+  if (refreshQueued) return
+  refreshQueued = true
+  setImmediate(() => {
+    refreshQueued = false
+    if (activeWin === null || activeSetter === null) return
+    poll(activeWin, activeSetter)
+  })
+}
+
+/** 外部触发穿透重算（A3 托盘 retry / 快照状态变化）；无窗口时 no-op */
+export function refreshPointerHit(): void {
+  scheduleRefresh()
+}
+
+/** 0.4.3：拖拽会话命中锁。true=强制可接收鼠标；false=立即恢复轮廓/矩形命中 */
+export function setSessionHitLock(locked: boolean): void {
+  if (sessionLocked === locked) return
+  sessionLocked = locked
+  if (locked) {
+    const win = activeWin
+    if (win !== null && activeSetter !== null && !win.isDestroyed()) {
+      setIgnore(win, activeSetter, false)
+    }
+    return
+  }
+  // 结束顺序要求：先解命中锁并立即重算穿透，再由会话保存最后位置。
+  // 若当前正处在 poll/onTick 内，延迟一轮避免重入；否则同步重算。
+  if (inPoll || activeWin === null || activeSetter === null) {
+    scheduleRefresh()
+    return
+  }
+  poll(activeWin, activeSetter)
 }
 
 /** 拖拽活动：通知轮询在宽限期内保持可点击（由 window:move-by 调用） */

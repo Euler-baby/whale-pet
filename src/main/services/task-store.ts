@@ -120,19 +120,19 @@ export interface TaskStoreOptions {
 // 结构校验（纯函数，导出给单测）
 // ---------------------------------------------------------------------------
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function isTimestamp(value: unknown): value is Timestamp {
+export function isTimestamp(value: unknown): value is Timestamp {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
-function isTimestampOrNull(value: unknown): value is Timestamp | null {
+export function isTimestampOrNull(value: unknown): value is Timestamp | null {
   return value === null || isTimestamp(value)
 }
 
-function isNoteOrNull(value: unknown): value is string | null {
+export function isNoteOrNull(value: unknown): value is string | null {
   return value === null || typeof value === 'string'
 }
 
@@ -145,7 +145,7 @@ function isTaskViewValue(value: unknown): value is TaskView {
 }
 
 /** 单条任务结构校验（v3 全字段必需；未知字段丢弃） */
-function parseTask(value: unknown): Task | null {
+export function parseTaskV3Record(value: unknown): Task | null {
   if (!isPlainObject(value)) return null
   const {
     id,
@@ -234,7 +234,7 @@ function parseTask(value: unknown): Task | null {
 }
 
 /** 单条项目结构校验（v3；未知字段丢弃） */
-function parseProject(value: unknown): Project | null {
+export function parseProjectRecord(value: unknown): Project | null {
   if (!isPlainObject(value)) return null
   const { id, name, note, createdAt, updatedAt } = value
 
@@ -280,7 +280,7 @@ function parsePending(value: unknown): HabitPendingSchedule | null | undefined {
  * 单条习惯结构校验（v3，docs/35 §1.1）：
  * revision 从 1 严格递增、currentCycle 与 revision 历史一致、pending 生效点=当前周期 endAt。
  */
-function parseHabit(value: unknown): Habit | null {
+export function parseHabitRecord(value: unknown): Habit | null {
   if (!isPlainObject(value)) return null
   const { id, name, note, createdAt, updatedAt, scheduleRevisions, currentCycle, pendingSchedule } =
     value
@@ -323,7 +323,7 @@ function parseHabit(value: unknown): Habit | null {
 }
 
 /** 单条打卡记录校验：归属习惯存在、cycle 快照一致、key 匹配、checkedAt 落在周期内且不早于习惯创建 */
-function parseHabitCheckin(
+export function parseHabitCheckinRecord(
   value: unknown,
   habitsById: ReadonlyMap<string, Habit>,
 ): HabitCheckin | null {
@@ -431,7 +431,7 @@ export function parseTasksFileV3(text: string | null): TasksParseResult {
   const projectIds = new Set<string>()
   const projectNames = new Set<string>()
   for (const item of rawProjects) {
-    const project = parseProject(item)
+    const project = parseProjectRecord(item)
     if (project === null || projectIds.has(project.id)) return invalid('invalid-shape')
     const nameKey = project.name.toLowerCase()
     if (projectNames.has(nameKey)) return invalid('invalid-shape')
@@ -444,7 +444,7 @@ export function parseTasksFileV3(text: string | null): TasksParseResult {
   const tasks: Task[] = []
   const taskIds = new Set<string>()
   for (const item of rawTasks) {
-    const task = parseTask(item)
+    const task = parseTaskV3Record(item)
     if (task === null || taskIds.has(task.id)) return invalid('invalid-shape')
     if (task.projectId !== null && !projectIds.has(task.projectId)) {
       return invalid('invalid-shape')
@@ -458,7 +458,7 @@ export function parseTasksFileV3(text: string | null): TasksParseResult {
   const habitIds = new Set<string>()
   const habitNames = new Set<string>()
   for (const item of rawHabits) {
-    const habit = parseHabit(item)
+    const habit = parseHabitRecord(item)
     if (habit === null || habitIds.has(habit.id)) return invalid('invalid-shape')
     const nameKey = habit.name.toLowerCase()
     if (habitNames.has(nameKey)) return invalid('invalid-shape')
@@ -473,7 +473,7 @@ export function parseTasksFileV3(text: string | null): TasksParseResult {
   const checkinIds = new Set<string>()
   const cycleKeys = new Set<string>()
   for (const item of rawCheckins) {
-    const record = parseHabitCheckin(item, habitsById)
+    const record = parseHabitCheckinRecord(item, habitsById)
     if (record === null || checkinIds.has(record.id) || cycleKeys.has(record.cycleKey)) {
       return invalid('invalid-shape')
     }

@@ -63,6 +63,103 @@ export interface WindowPlacement {
   scale: number
 }
 
+// ---------------------------------------------------------------------------
+// 0.4.3（契约 2.1）：显式拖拽会话；坐标由 main 读取 DIP，不由 renderer 上传
+// ---------------------------------------------------------------------------
+
+export type DragPhase = 'pressed' | 'dragging' | 'ended'
+
+export type DragReason =
+  | 'release'
+  | 'cancel'
+  | 'lost-capture'
+  | 'blur'
+  | 'hidden'
+  | 'renderer-gone'
+  | 'timeout'
+  | 'buttons-released'
+  | 'physical-released'
+  | 'physical-unknown'
+  | 'physical-stale'
+  | 'helper-unavailable'
+
+export interface DragBeginInput {
+  clientGestureId: string
+}
+
+export interface DragBeginResult {
+  accepted: boolean
+  sessionId: string | null
+  phase: DragPhase
+  reason: DragReason | null
+}
+
+export interface DragUpdateInput {
+  sessionId: string
+  clientGestureId: string
+  moveSeq: number
+  buttons: number
+}
+
+export interface DragUpdateResult {
+  accepted: boolean
+  phase: DragPhase
+  dragging: boolean
+  moveSeq: number
+  reason: DragReason | null
+}
+
+export interface DragHeartbeatInput {
+  sessionId: string
+  clientGestureId: string
+  heartbeatSeq: number
+  buttons: number
+}
+
+export interface DragHeartbeatResult {
+  accepted: boolean
+  phase: DragPhase
+  reason: DragReason | null
+}
+
+export interface DragEndInput {
+  clientGestureId: string
+  sessionId?: string
+  reason: DragReason
+}
+
+export interface DragEndResult {
+  ended: boolean
+  alreadyEnded: boolean
+  reason: DragReason | null
+}
+
+// ---------------------------------------------------------------------------
+// 0.4.3（契约 2.2）：A3 透明命中快照；renderer 只发帧/矩阵，不传图片路径
+// ---------------------------------------------------------------------------
+
+export type HitMaskRejectReason =
+  'mask-unavailable' | 'unknown-frame' | 'invalid-layer' | 'stale-generation' | 'stale-seq'
+
+export interface HitMaskLayer {
+  frameId: string
+  /** source 像素 → 内容区 DIP 的仿射矩阵 [a,b,c,d,e,f] */
+  matrix: [number, number, number, number, number, number]
+  opacity: number
+}
+
+export interface HitMaskSnapshotInput {
+  generation: string
+  seq: number
+  /** 按绘制顺序，先底后顶；最多两层 */
+  layers: HitMaskLayer[]
+}
+
+export interface HitMaskSnapshotResult {
+  accepted: boolean
+  reason: HitMaskRejectReason | null
+}
+
 export interface PetState {
   name: string
   /** 由 intimacy 阈值派生，可缓存；不存 exp */
@@ -307,6 +404,7 @@ export interface BubbleAction {
 
 /** v1 气泡（应用内唯一通知形态；无 ack 动作，P2 再扩展） */
 export interface Bubble {
+  source?: 'focus'
   /** 任务提醒提供显式入口；普通台词不带动作。 */
   action?: 'open-tasks'
   id: string
@@ -397,6 +495,7 @@ export interface ClearResult {
 
 /** v1 bootstrap：窗口壳 + 设置，不含任何学习数据 */
 export interface Bootstrap {
+  focus: import('./focus').FocusSnapshot
   ipcVersion: string
   now: Timestamp
   spriteState: SpriteState
@@ -413,6 +512,7 @@ export interface Bootstrap {
 
 /** main → renderer 推送事件（单通道 `pet:event`，preload 只订阅一次） */
 export type PetEvent =
+  | { type: 'focus'; focus: import('./focus').FocusSnapshot }
   | { type: 'bubble'; bubble: Bubble }
   | { type: 'bubble-dismiss'; bubbleId: string }
   | { type: 'pet-state'; spriteState: SpriteState }
@@ -424,6 +524,8 @@ export type PetEvent =
   | { type: 'tasks-urgent'; urgentTasks: UrgentTasksState }
   /** 独立打卡数据变化（0.4）；任务窗重新拉取 habit 快照，不触发任务刷新 */
   | { type: 'habits-changed' }
+  /** 0.4.3 A3：托盘重试角色交互；renderer 需换 generation 重载并重发首快照 */
+  | { type: 'hit-mask-retry' }
 
 // ---------------------------------------------------------------------------
 // 任务清单（契约 1.5；自用 MVP，设计见 docs/23-tasklist-mvp.md）
@@ -442,7 +544,25 @@ export type TaskImportance = 'urgent' | 'high' | 'normal' | 'low'
 export type ReminderLeadMin = 5 | 15 | 30 | 60
 
 /** HUD 常驻卡片显示范围（0.3.2，契约 1.9）：仅紧急 / 紧急+今日到期 */
-export type HudScope = 'urgent' | 'urgent-due'
+export type HudScope = 'urgent' | 'urgent-due' | 'today'
+
+/** 0.5.2 本地备份，路径只由主进程原生对话框选择。 */
+export interface BackupSummary {
+  directory: string
+  appVersion: string
+  createdAt: number
+  bytes: number
+  tasks: number
+  projects: number
+  habits: number
+  checkins: number
+  events: number
+  warnings: string[]
+}
+
+export type DataBackupResult = { status: 'cancelled' } | { status: 'ok'; summary: BackupSummary }
+export type BackupInspectionResult =
+  { status: 'cancelled' } | { status: 'ok'; summary: BackupSummary; token: string }
 
 /** 倒计时分级：无截止 / >1 天 / <1 天 / <1 小时 / 已过期（docs/25 §5.1；颜色由 UI 映射） */
 export type TaskCountdownLevel = 'none' | 'far' | 'soon' | 'imminent' | 'overdue'
@@ -458,6 +578,12 @@ export interface TaskViewCounts {
   completed: number
   archived: number
   overdue: number
+  /** 3.0：当前筛选范围内的今日成员总数。 */
+  todayTotal?: number
+  /** 3.0：当前筛选范围内的今日已完成数。 */
+  todayDone?: number
+  /** 3.0：独立全局搁置数，不受当前筛选影响。 */
+  deferredCount?: number
 }
 
 /** 双阶段提醒消费标记（0.4）；dueAt 必须与 Task.dueAt 一致 */
@@ -504,6 +630,129 @@ export interface Task {
   reminderLeadMinOverride: number | null
   /** 0.4：两阶段提醒消费状态 */
   reminderState: TaskReminderState
+}
+
+// ---------------------------------------------------------------------------
+// 0.5.0 B1 冻结类型（B4 已切换运行时，B5 已接入只读日志 UI；docs/49）
+// ---------------------------------------------------------------------------
+
+/** tasks.json v4 任务；B4 运行时已切换，旧 v3 Task 类型仅供历史纯函数/回归保留。 */
+export interface TaskV4 extends Task {
+  /** v4 禁止复用旧 pin 字段。 */
+  todayPinnedDayKey: null
+  /** 未完成任务持续计划区间的开始；null = 不延续。 */
+  todaySelectedAt: Timestamp | null
+  /** 当前/完成当日成员证据；活动任务跨日仍以 todaySelectedAt 为准。 */
+  todayMemberDayKey: DayKey | null
+  /** 不可恢复日志归档时间；非空即终态。 */
+  loggedAt: Timestamp | null
+  /** 项目任务日志归档时的项目名快照；非项目任务恒 null。 */
+  loggedProjectName: string | null
+}
+
+export type TaskEventKind =
+  | 'created'
+  | 'planned'
+  | 'unplanned'
+  | 'updated'
+  | 'completed'
+  | 'reopened'
+  | 'deferred'
+  | 'resumed'
+  | 'logged'
+  | 'deleted'
+  | 'restored'
+
+export interface TaskEventSnapshot {
+  title: string
+  category: TaskCategory | null
+  projectId: string | null
+  projectName: string | null
+  importance: TaskImportance
+  dueAt: Timestamp | null
+  note: string | null
+  status: TaskStatus
+  completedAt: Timestamp | null
+  archivedAt: Timestamp | null
+  loggedAt: Timestamp | null
+}
+
+/** created 事件保存的规范化请求；用于跨重启幂等比较。 */
+export interface NormalizedTaskCreateRequest {
+  title: string
+  category: TaskCategory | null
+  projectId: string | null
+  importance: TaskImportance
+  dueAt: Timestamp | null
+  note: string | null
+  reminderLeadMinOverride: number | null
+  addToToday: boolean
+}
+
+export interface TaskCreateV4Input extends TaskCreateInput {
+  /** renderer 每次用户提交生成并在重试时复用；8–128 字符。 */
+  clientRequestId: string
+  /** true = 与创建同一事务加入当前业务日。 */
+  addToToday: boolean
+}
+
+export interface TaskSetTodayInput {
+  id: string
+  selected: boolean
+}
+
+export interface TaskEvent {
+  id: string
+  taskId: string
+  kind: TaskEventKind
+  at: Timestamp
+  dayKey: DayKey
+  dayStartAt: Timestamp
+  dayEndAt: Timestamp
+  snapshot: TaskEventSnapshot
+  planning: boolean
+  todayMemberDayKey: DayKey | null
+  /** 仅 created 事件非空。 */
+  clientRequestId: string | null
+  /** 仅 created 事件非空。 */
+  createRequest: NormalizedTaskCreateRequest | null
+}
+
+export interface JournalMonthDay {
+  dayKey: DayKey
+  plannedCount: number
+  completedCount: number
+  eventCount: number
+}
+
+export interface JournalMonth {
+  monthKey: string
+  days: JournalMonthDay[]
+}
+
+export interface JournalTaskProjection {
+  taskId: string
+  source: 'planned' | 'continued'
+  snapshot: TaskEventSnapshot
+}
+
+export interface JournalCompletedProjection {
+  taskId: string
+  /** 完成事件发生时，该任务是否已在当日计划投影中。 */
+  planned: boolean
+  snapshot: TaskEventSnapshot
+}
+
+export interface JournalDayPage {
+  dayKey: DayKey
+  dayStartAt: Timestamp
+  dayEndAt: Timestamp
+  plannedCount: number
+  completedCount: number
+  plannedTasks: JournalTaskProjection[]
+  completedTasks: JournalCompletedProjection[]
+  events: TaskEvent[]
+  nextOffset: number | null
 }
 
 /** 每日打卡记录历史类型（0.2 旧功能；v3 起不再持久化/暴露，仅迁移模块内部使用） */
@@ -607,7 +856,7 @@ export interface UrgentTasksState {
 }
 
 /** HUD 显示范围设置值（同 Settings.hudScope，单独导出供 UI 复用） */
-export const HUD_SCOPES = ['urgent', 'urgent-due'] as const
+export const HUD_SCOPES = ['urgent', 'urgent-due', 'today'] as const
 
 // ---------------------------------------------------------------------------
 // 项目（0.3.1b，契约 1.8；数据仍在 tasks.json v2 内，不新增迁移）

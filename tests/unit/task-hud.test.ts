@@ -144,6 +144,9 @@ function harness(options: HarnessOptions = {}) {
     setTasks: (next: readonly Task[]): void => {
       tasks = next.map((task) => ({ ...task }))
     },
+    setProjectName: (name: string): void => {
+      if (projects[0]) projects[0].name = name
+    },
     setSettings: (patch: Partial<Settings>): void => {
       settings = { ...settings, ...patch }
     },
@@ -210,6 +213,35 @@ describe('getState', () => {
 })
 
 describe('refresh 与事件去重', () => {
+  it('相同ID的标题、截止、重要性、分类和项目名变化均立即推送，100次相同快照不重复', () => {
+    const task = { ...makeTask({ importance: 'urgent', dueAt: at(18) }), todaySelectedAt: BASE }
+    const h = harness({ tasks: [task], projects: [makeProject()], settings: { hudScope: 'today' } })
+    h.hud.refresh(BASE)
+    for (let index = 0; index < 100; index++) h.hud.refresh(BASE + index)
+    expect(h.events).toHaveLength(1)
+    const changes: Partial<Task>[] = [
+      { title: '新标题' },
+      { dueAt: at(17) },
+      { importance: 'high' },
+      { category: 'study' },
+      { category: null, projectId: 'proj-1' },
+    ]
+    for (const [index, change] of changes.entries()) {
+      Object.assign(task, change)
+      h.setTasks([task])
+      h.hud.refresh(BASE)
+      expect(h.events).toHaveLength(index + 2)
+    }
+    h.setProjectName('新项目名')
+    h.hud.refresh(BASE)
+    expect(h.events).toHaveLength(7)
+    expect(h.events.at(-1)).toMatchObject({
+      type: 'tasks-urgent',
+      urgentTasks: {
+        tasks: [{ title: '新标题', dueAt: at(17), importance: 'high', projectName: '新项目名' }],
+      },
+    })
+  })
   it('首次推送一次；状态不变不重复；变化才推送', () => {
     const h = harness({ tasks: [makeTask({ id: 'u', importance: 'urgent' })] })
     h.hud.refresh(BASE)

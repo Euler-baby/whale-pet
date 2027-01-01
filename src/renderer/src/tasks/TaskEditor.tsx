@@ -1,7 +1,7 @@
 /**
  * 任务编辑模态（0.4；docs/34 §4/§6）
  *
- * - 归属只读：本版不支持任务在分类/项目之间移动，编辑不发送 category
+ * - 普通任务允许在生活/运动/学习间修改；项目任务仍锁定项目归属
  * - 提醒提前量：跟随全局默认（当前 X 分钟）或自定义 1–1440 整数分钟
  * - 保存失败保留输入并显示错误；取消不写入
  */
@@ -9,12 +9,14 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 
 import {
+  TASK_CATEGORIES,
+  TASK_CATEGORY_LABELS,
   TASK_IMPORTANCE_LABELS,
   TASK_IMPORTANCES,
   TASK_NOTE_MAX,
   TASK_TITLE_MAX,
 } from '@shared/tasks'
-import type { Task, TaskImportance, TaskPatch } from '@shared/types'
+import type { Task, TaskCategory, TaskImportance, TaskPatch } from '@shared/types'
 
 import { datetimeLocalToTimestamp, timestampToDatetimeLocal } from './date-input'
 import {
@@ -46,6 +48,7 @@ export default function TaskEditor({
   const saving = useRef(false)
   const composing = useRef(false)
   const [title, setTitle] = useState(task.title)
+  const [category, setCategory] = useState<TaskCategory>(task.category ?? 'life')
   const [importance, setImportance] = useState<TaskImportance>(task.importance)
   const [due, setDue] = useState(() => timestampToDatetimeLocal(task.dueAt))
   const [reminderMode, setReminderMode] = useState<'default' | 'custom'>(
@@ -89,9 +92,9 @@ export default function TaskEditor({
     setBusy(true)
     setError(null)
     try {
-      // 未改时间则保留原时间戳的秒/毫秒；不发送 category（本版不支持移动归属）。
       await onSave({
         title: title.trim(),
+        ...(task.projectId === null ? { category } : {}),
         importance,
         dueAt: due === timestampToDatetimeLocal(task.dueAt) ? task.dueAt : dueAt,
         note: note.trim() || null,
@@ -133,7 +136,8 @@ export default function TaskEditor({
           编辑任务
         </h2>
         <p className="modal__hint">
-          归属：{taskAttributionLabel(task, projectName)}（本版不支持在分类/项目间移动）
+          归属：{taskAttributionLabel(task, projectName)}
+          {task.projectId === null ? '（可修改三分类）' : '（项目任务归属锁定）'}
         </p>
         <fieldset className="modal__fields" disabled={busy}>
           <label className="field">
@@ -146,6 +150,22 @@ export default function TaskEditor({
             />
           </label>
           <div className="field-row">
+            {task.projectId === null ? (
+              <label className="field">
+                <span className="field__label">分类</span>
+                <select
+                  aria-label="编辑任务分类"
+                  value={category}
+                  onChange={(event) => setCategory(event.target.value as TaskCategory)}
+                >
+                  {TASK_CATEGORIES.map((value) => (
+                    <option key={value} value={value}>
+                      {TASK_CATEGORY_LABELS[value]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
             <label className="field">
               <span className="field__label">编辑重要性</span>
               <select

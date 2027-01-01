@@ -156,7 +156,18 @@ export function createTaskHud(deps: TaskHudDeps): TaskHud {
   }
 
   const stateKey = (state: UrgentTasksState): string =>
-    `${state.tasks.map((task) => task.id).join(',')}|${String(state.total)}|${String(state.queued)}`
+    JSON.stringify([
+      state.tasks.map(({ id, title, dueAt, importance, category, projectName }) => [
+        id,
+        title,
+        dueAt,
+        importance,
+        category,
+        projectName,
+      ]),
+      state.total,
+      state.queued,
+    ])
 
   const emitState = (state: UrgentTasksState): void => {
     const key = stateKey(state)

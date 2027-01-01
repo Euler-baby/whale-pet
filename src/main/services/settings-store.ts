@@ -56,7 +56,7 @@ export function isCustomReminderLeadMin(value: unknown): value is number {
   )
 }
 
-/** HUD 显示范围允许值（契约 1.9）：仅紧急 / 紧急+今日到期 */
+/** HUD 显示范围允许值：仅紧急 / 紧急+今日到期 / 仅已加入今日 */
 function isHudScope(value: unknown): value is Settings['hudScope'] {
   return typeof value === 'string' && (HUD_SCOPES as readonly string[]).includes(value)
 }

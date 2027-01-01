@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 1,
+  "generator": "a3-base-frame-extract@1",
+  "note": "Derived PNG frames from existing animated WebP via Chromium ImageDecoder (A3 prototype); build inputs only, not new artwork.",
+  "animations": [
+    {
+      "name": "idle",
+      "source": "assets/sprites/whale-girl-v1/idle.webp",
+      "sourceSha256": "5856f3321d895449fada258d5c06d0fda001cfc5e965a4b2530e51206129fdcf",
+      "width": 480,
+      "height": 480,
+      "loop": true,
+      "frames": [
+        {
+          "index": 0,
+          "file": "idle-0.png",
+          "durationMs": 3600,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "f7ef5228271b3c7f119054e1372bebba1be5f5ea845927450986b63984c3a3f5"
+        },
+        {
+          "index": 1,
+          "file": "idle-1.png",
+          "durationMs": 70,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "5a4740be8df692933c62297c37ee799776e29410768d087f10a67a35ed49cd49"
+        },
+        {
+          "index": 2,
+          "file": "idle-2.png",
+          "durationMs": 100,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "9bc68c46c9bf339944050f16db2da862725f86f833e3bf43d8b0014ab94acd98"
+        },
+        {
+          "index": 3,
+          "file": "idle-3.png",
+          "durationMs": 80,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "d1adc6a4d0ccc01f2fc607016422112290172eaa9f71d4930c6a629563acd908"
+        }
+      ]
+    },
+    {
+      "name": "happy",
+      "source": "assets/sprites/whale-girl-v1/happy.webp",
+      "sourceSha256": "91b8079255664f71860f8798a74a22120fb8a5a6af9303300b33abbd23787205",
+      "width": 480,
+      "height": 480,
+      "loop": true,
+      "frames": [
+        {
+          "index": 0,
+          "file": "happy-0.png",
+          "durationMs": 1100,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "2138098d8028e1e354b5ccf9150d361318a96a6f3c96785306d80cebdc0f04b7"
+        },
+        {
+          "index": 1,
+          "file": "happy-1.png",
+          "durationMs": 100,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "ad801d9dafa798db1df1806e98e1d2179dda68b09c0a9b9edbb61dd05ff7e2ce"
+        },
+        {
+          "index": 2,
+          "file": "happy-2.png",
+          "durationMs": 180,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "2630c56ba78819b05e6d4723a80f6a5c67706957817852a6d384b589760fcf40"
+        },
+        {
+          "index": 3,
+          "file": "happy-3.png",
+          "durationMs": 100,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "1fc3d2489f98749a35aa61914dc25313496c04985fe5300df61e505e8518b484"
+        }
+      ]
+    },
+    {
+      "name": "sleepy",
+      "source": "assets/sprites/whale-girl-v1/sleepy.webp",
+      "sourceSha256": "110614ba9695b1824a149ada66fe5561f39f87de382c1b27f96e11dc47709422",
+      "width": 480,
+      "height": 480,
+      "loop": true,
+      "frames": [
+        {
+          "index": 0,
+          "file": "sleepy-0.png",
+          "durationMs": 900,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "f5c85f786c2f7fb2ec3135c154e33dc849b73b1f316856276b1711e87f2ec614"
+        },
+        {
+          "index": 1,
+          "file": "sleepy-1.png",
+          "durationMs": 900,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "40edb02e76dd5b6e09bf85c2f2c09c4c01e5ee6d1749f98cb9df7bda04231207"
+        },
+        {
+          "index": 2,
+          "file": "sleepy-2.png",
+          "durationMs": 900,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "9b0ffeffec1472b3073b10322985c0cc328ccb420164f952118d23d88e7d516d"
+        },
+        {
+          "index": 3,
+          "file": "sleepy-3.png",
+          "durationMs": 900,
+          "width": 480,
+          "height": 480,
+          "pngSha256": "0b0ec526cfe40106c2c372113453848d058bcda05f3efcfdc29d859e843877c0"
+        }
+      ]
+    }
+  ]
+}

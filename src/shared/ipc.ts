@@ -13,10 +13,20 @@
  * 这些学习通道随 P2 方案保留在文档中，不进入本契约（删除 = major，见 ipc-version.ts）。
  *
  * 硬规则：
- * 1. **只加不改**；删除/改语义 → major（当前 2.0.0，首次发布前由 ADR-0004 重置）。
+ * 1. **只加不改**；删除/改语义 → major（当前 3.3.0，首次发布前由 ADR-0004 重置）。
  * 2. 入参一律 strictObject：多余字段直接拒绝（防 typo 静默失败）。
  * 3. 时间戳 epoch ms；v1 无 day_key（任务清单沿用 rules.ts 业务日）。
  *
+ * 3.3（0.6.0）：专注状态、时长和阶段控制，51 invoke + 1 event。
+ * 3.2（0.5.2）：本地备份与独立目录恢复，44 invoke + 1 event。
+ * 3.1（0.5.1）：项目排序（仅任务窗）与 HUD today 档；41 invoke + 1 event。
+ *
+ * 3.0（0.5.0 B4）：tasks:create 改为必填幂等键/今日选择，新增手动今日、日志终态与
+ * 日/月日志查询；共 40 invoke + 1 event。
+ * 2.2（0.4.3 A3）：新增 pet-only `window:hit-mask-snapshot`，event 增加
+ * `hit-mask-retry`；共 36 invoke + 1 event。
+ * 2.1（0.4.3 A1）：新增 drag begin/update/heartbeat/end 4 个 pet-only 通道；
+ * session 存活期间旧 `window:move-by` 拒绝位移；共 35 invoke + 1 event。
  * 2.0（0.4.0）：删除旧整体打卡 `tasks:checkin` 与 TaskStats 旧字段（major）；新增
  * `tasks:set-archived` + habits×6；tasks:list 增加 view/category/viewScope；共 31 invoke + 1 event。
  * 1.10（0.3.3）：`pet:event.pet-action` 瞬时角色动作；无新增 invoke。
@@ -27,12 +37,25 @@
  * 1.7（0.3.1a）：settings 新增可选 `reminderLeadMin`；任务模型切 v2（三分类 + urgent）。
  */
 import { z } from 'zod'
+import { targetSchema, configureSchema } from './focus'
+import type { FocusSnapshot, FocusTarget, FocusDurations } from './focus'
 
 import { IPC } from './ipc-channels'
 import type { IpcChannel, IpcInvokeChannel } from './ipc-channels'
 import type { PetRect } from './pet-layout'
 import type {
   Bootstrap,
+  DataBackupResult,
+  BackupInspectionResult,
+  DragBeginInput,
+  DragBeginResult,
+  DragEndInput,
+  DragEndResult,
+  DragHeartbeatInput,
+  DragHeartbeatResult,
+  DragReason,
+  DragUpdateInput,
+  DragUpdateResult,
   Habit,
   HabitCheckin,
   HabitCheckinInput,
@@ -45,6 +68,9 @@ import type {
   HabitSchedule,
   HabitSnapshot,
   HabitUpdateInput,
+  HitMaskLayer,
+  HitMaskSnapshotInput,
+  HitMaskSnapshotResult,
   PetEvent,
   Settings,
   SettingsPatch,
@@ -55,15 +81,19 @@ import type {
   ProjectCreateInput,
   ProjectPatch,
   ProjectUpdateInput,
+  JournalDayPage,
+  JournalMonth,
   Task,
   TaskCategory,
   TaskCategorySelection,
-  TaskCreateInput,
+  TaskCreateV4Input,
   TaskImportance,
   TaskPatch,
   TaskReminderState,
   TaskScope,
   TaskStats,
+  TaskSetTodayInput,
+  TaskV4,
   TaskToggleInput,
   TaskUpdateInput,
   TasksListInput,
@@ -104,10 +134,72 @@ export const zWindowSetBubbleRegionInput = z.strictObject({
   rect: zBubbleRect.nullable(),
 })
 
+// 0.4.3（契约 2.1）：显式拖拽会话。坐标由 main 读取 DIP；renderer 只发交互信号/序号。
+const zDragReason = z.enum([
+  'release',
+  'cancel',
+  'lost-capture',
+  'blur',
+  'hidden',
+  'renderer-gone',
+  'timeout',
+  'buttons-released',
+  'physical-released',
+  'physical-unknown',
+  'physical-stale',
+  'helper-unavailable',
+])
+export const zWindowDragBeginInput = z.strictObject({
+  clientGestureId: z.string().min(1).max(100),
+})
+export const zWindowDragUpdateInput = z.strictObject({
+  sessionId: z.string().min(1).max(100),
+  clientGestureId: z.string().min(1).max(100),
+  moveSeq: z.number().int().min(1),
+  buttons: z.number().int().min(0).max(255),
+})
+export const zWindowDragHeartbeatInput = z.strictObject({
+  sessionId: z.string().min(1).max(100),
+  clientGestureId: z.string().min(1).max(100),
+  heartbeatSeq: z.number().int().min(1),
+  buttons: z.number().int().min(0).max(255),
+})
+export const zWindowDragEndInput = z.strictObject({
+  clientGestureId: z.string().min(1).max(100),
+  sessionId: z.string().min(1).max(100).optional(),
+  reason: zDragReason,
+})
+
+// 0.4.3（契约 2.2）：A3 快照。matrix 把素材像素映射到 240×240 内容区 DIP。
+const zHitMaskMatrix = z.tuple([
+  z.number().finite(),
+  z.number().finite(),
+  z.number().finite(),
+  z.number().finite(),
+  z.number().finite(),
+  z.number().finite(),
+])
+const zHitMaskLayer = z.strictObject({
+  frameId: z.string().min(1).max(128),
+  matrix: zHitMaskMatrix,
+  opacity: z.number().finite().min(0).max(1),
+})
+export const zWindowHitMaskSnapshotInput = z
+  .strictObject({
+    generation: z.string().min(1).max(128),
+    seq: z.number().int().min(1),
+    layers: z.array(zHitMaskLayer).min(1).max(2),
+  })
+  .superRefine((value, ctx) => {
+    if (value.layers.length > 2) {
+      ctx.addIssue({ code: 'custom', message: '最多两层' })
+    }
+  })
+
 export const zSettingsGetInput = z.undefined()
 const zReminderLeadMin = z.union([z.literal(5), z.literal(15), z.literal(30), z.literal(60)])
 const zCustomReminderLeadMin = z.number().int().min(1).max(1440).nullable()
-const zHudScope = z.enum(['urgent', 'urgent-due'])
+const zHudScope = z.enum(['urgent', 'urgent-due', 'today'])
 export const zSettingsPatch = z.strictObject({
   autostart: z.boolean().optional(),
   muted: z.boolean().optional(),
@@ -116,6 +208,12 @@ export const zSettingsPatch = z.strictObject({
   hudScope: zHudScope.optional(),
 })
 export const zSettingsUpdateInput = z.strictObject({ patch: zSettingsPatch })
+export const zBackupCreateInput = z.undefined()
+export const zBackupInspectInput = z.undefined()
+export const zBackupRestoreNewInput = z.strictObject({
+  token: z.uuid(),
+  cancel: z.literal(true).optional(),
+})
 
 // 任务清单（v1.5）：入参 schema 与 types.ts 的接口一一对应
 // 0.3.1a（契约 1.7）：三分类 life/sport/study；重要性新增 urgent；项目任务在 0.3.1b 才可创建
@@ -155,6 +253,8 @@ export const zTasksCreateInput = z
     dueAt: z.number().finite().nullable().optional(),
     note: z.string().max(500).nullable().optional(),
     reminderLeadMinOverride: zReminderLeadOverride.optional(),
+    clientRequestId: z.string().min(8).max(128),
+    addToToday: z.boolean(),
   })
   .superRefine((value, ctx) => {
     if (value.category != null && value.projectId != null) {
@@ -185,6 +285,19 @@ export const zTasksSetArchivedInput = z.strictObject({
 export const zTasksStatsInput = z.undefined()
 export const zTasksRestoreInput = z.strictObject({ id: z.string().min(1).max(64) })
 export const zTasksOpenInput = z.undefined()
+export const zTasksSetTodayInput = z.strictObject({
+  id: z.string().min(1).max(64),
+  selected: z.boolean(),
+})
+export const zTasksLogInput = z.strictObject({ id: z.string().min(1).max(64) })
+export const zJournalMonthInput = z.strictObject({
+  monthKey: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
+})
+export const zJournalDayInput = z.strictObject({
+  dayKey: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])-([0-2]\d|3[01])$/),
+  offset: z.number().int().min(0).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+})
 
 // 项目（0.3.1b，契约 1.8）
 const zProjectName = z.string().min(1).max(40)
@@ -202,6 +315,7 @@ export const zProjectsUpdateInput = z.strictObject({
   id: z.string().min(1).max(64),
   patch: zProjectsPatch,
 })
+export const zProjectsReorderInput = z.strictObject({ ids: z.array(z.string().min(1).max(64)) })
 export const zProjectsDeleteInput = z.strictObject({ id: z.string().min(1).max(64) })
 
 // 独立打卡（0.4.0，IPC 2.0）
@@ -260,6 +374,16 @@ export type SettingsUpdateInput = z.infer<typeof zSettingsUpdateInput>
 // ---------------------------------------------------------------------------
 
 export interface IpcInvokeMap {
+  [IPC.focusGet]: { input: undefined; output: FocusSnapshot }
+  [IPC.focusStart]: { input: FocusTarget; output: FocusSnapshot }
+  [IPC.focusPause]: { input: FocusTarget; output: FocusSnapshot }
+  [IPC.focusResume]: { input: FocusTarget; output: FocusSnapshot }
+  [IPC.focusStop]: { input: FocusTarget; output: FocusSnapshot }
+  [IPC.focusStartBreak]: { input: FocusTarget; output: FocusSnapshot }
+  [IPC.focusUpdateDurations]: {
+    input: FocusTarget & { durations: FocusDurations }
+    output: FocusSnapshot
+  }
   [IPC.appBootstrap]: { input: undefined; output: Bootstrap }
 
   [IPC.windowSetClickThrough]: { input: z.infer<typeof zWindowSetClickThroughInput>; output: void }
@@ -277,23 +401,39 @@ export interface IpcInvokeMap {
     input: z.infer<typeof zWindowSetBubbleRegionInput>
     output: void
   }
+  [IPC.windowDragBegin]: { input: DragBeginInput; output: DragBeginResult }
+  [IPC.windowDragUpdate]: { input: DragUpdateInput; output: DragUpdateResult }
+  [IPC.windowDragHeartbeat]: { input: DragHeartbeatInput; output: DragHeartbeatResult }
+  [IPC.windowDragEnd]: { input: DragEndInput; output: DragEndResult }
+  [IPC.windowHitMaskSnapshot]: { input: HitMaskSnapshotInput; output: HitMaskSnapshotResult }
 
   [IPC.settingsGet]: { input: undefined; output: Settings }
   [IPC.settingsUpdate]: { input: SettingsUpdateInput; output: Settings }
+  [IPC.backupCreate]: { input: undefined; output: DataBackupResult }
+  [IPC.backupInspect]: { input: undefined; output: BackupInspectionResult }
+  [IPC.backupRestoreNew]: {
+    input: z.infer<typeof zBackupRestoreNewInput>
+    output: DataBackupResult
+  }
 
   [IPC.tasksList]: { input: TasksListInput; output: TasksSnapshot }
-  [IPC.tasksCreate]: { input: TaskCreateInput; output: Task }
-  [IPC.tasksUpdate]: { input: TaskUpdateInput; output: Task }
-  [IPC.tasksToggle]: { input: TaskToggleInput; output: Task }
+  [IPC.tasksCreate]: { input: TaskCreateV4Input; output: TaskV4 }
+  [IPC.tasksUpdate]: { input: TaskUpdateInput; output: TaskV4 }
+  [IPC.tasksToggle]: { input: TaskToggleInput; output: TaskV4 }
   [IPC.tasksDelete]: { input: z.infer<typeof zTasksDeleteInput>; output: void }
   [IPC.tasksStats]: { input: undefined; output: TaskStats }
-  [IPC.tasksRestore]: { input: z.infer<typeof zTasksRestoreInput>; output: Task }
+  [IPC.tasksRestore]: { input: z.infer<typeof zTasksRestoreInput>; output: TaskV4 }
   [IPC.tasksOpen]: { input: undefined; output: void }
-  [IPC.tasksSetArchived]: { input: z.infer<typeof zTasksSetArchivedInput>; output: Task }
+  [IPC.tasksSetArchived]: { input: z.infer<typeof zTasksSetArchivedInput>; output: TaskV4 }
+  [IPC.tasksSetToday]: { input: TaskSetTodayInput; output: TaskV4 }
+  [IPC.tasksLog]: { input: z.infer<typeof zTasksLogInput>; output: TaskV4 }
+  [IPC.journalMonth]: { input: z.infer<typeof zJournalMonthInput>; output: JournalMonth }
+  [IPC.journalDay]: { input: z.infer<typeof zJournalDayInput>; output: JournalDayPage }
 
   [IPC.projectsList]: { input: undefined; output: Project[] }
   [IPC.projectsCreate]: { input: ProjectCreateInput; output: Project }
   [IPC.projectsUpdate]: { input: ProjectUpdateInput; output: Project }
+  [IPC.projectsReorder]: { input: z.infer<typeof zProjectsReorderInput>; output: void }
   [IPC.projectsDelete]: { input: z.infer<typeof zProjectsDeleteInput>; output: void }
 
   [IPC.habitsList]: { input: undefined; output: HabitSnapshot[] }
@@ -309,6 +449,13 @@ export type IpcOutput<C extends IpcInvokeChannel> = IpcInvokeMap[C]['output']
 
 /** 入参校验表：main 侧 handler 注册前必须先 parse（多余字段会被 strictObject 拒绝） */
 export const IPC_INPUT_SCHEMAS = {
+  [IPC.focusGet]: z.undefined(),
+  [IPC.focusStart]: targetSchema,
+  [IPC.focusPause]: targetSchema,
+  [IPC.focusResume]: targetSchema,
+  [IPC.focusStop]: targetSchema,
+  [IPC.focusStartBreak]: targetSchema,
+  [IPC.focusUpdateDurations]: configureSchema,
   [IPC.appBootstrap]: zAppBootstrapInput,
   [IPC.windowSetClickThrough]: zWindowSetClickThroughInput,
   [IPC.windowGetClickThrough]: zWindowGetClickThroughInput,
@@ -319,8 +466,16 @@ export const IPC_INPUT_SCHEMAS = {
   [IPC.windowShowContextMenu]: zWindowShowContextMenuInput,
   [IPC.windowSetBubbleVisible]: zWindowSetBubbleVisibleInput,
   [IPC.windowSetBubbleRegion]: zWindowSetBubbleRegionInput,
+  [IPC.windowDragBegin]: zWindowDragBeginInput,
+  [IPC.windowDragUpdate]: zWindowDragUpdateInput,
+  [IPC.windowDragHeartbeat]: zWindowDragHeartbeatInput,
+  [IPC.windowDragEnd]: zWindowDragEndInput,
+  [IPC.windowHitMaskSnapshot]: zWindowHitMaskSnapshotInput,
   [IPC.settingsGet]: zSettingsGetInput,
   [IPC.settingsUpdate]: zSettingsUpdateInput,
+  [IPC.backupCreate]: zBackupCreateInput,
+  [IPC.backupInspect]: zBackupInspectInput,
+  [IPC.backupRestoreNew]: zBackupRestoreNewInput,
   [IPC.tasksList]: zTasksListInput,
   [IPC.tasksCreate]: zTasksCreateInput,
   [IPC.tasksUpdate]: zTasksUpdateInput,
@@ -330,10 +485,15 @@ export const IPC_INPUT_SCHEMAS = {
   [IPC.tasksRestore]: zTasksRestoreInput,
   [IPC.tasksOpen]: zTasksOpenInput,
   [IPC.tasksSetArchived]: zTasksSetArchivedInput,
+  [IPC.tasksSetToday]: zTasksSetTodayInput,
+  [IPC.tasksLog]: zTasksLogInput,
+  [IPC.journalMonth]: zJournalMonthInput,
+  [IPC.journalDay]: zJournalDayInput,
   [IPC.projectsList]: zProjectsListInput,
   [IPC.projectsCreate]: zProjectsCreateInput,
   [IPC.projectsUpdate]: zProjectsUpdateInput,
   [IPC.projectsDelete]: zProjectsDeleteInput,
+  [IPC.projectsReorder]: zProjectsReorderInput,
   [IPC.habitsList]: zHabitsListInput,
   [IPC.habitsCreate]: zHabitsCreateInput,
   [IPC.habitsUpdate]: zHabitsUpdateInput,
@@ -348,6 +508,13 @@ export const IPC_INPUT_SCHEMAS = {
 
 export interface PetApi {
   // app
+  getFocus(): Promise<FocusSnapshot>
+  startFocus(input: FocusTarget): Promise<FocusSnapshot>
+  pauseFocus(input: FocusTarget): Promise<FocusSnapshot>
+  resumeFocus(input: FocusTarget): Promise<FocusSnapshot>
+  stopFocus(input: FocusTarget): Promise<FocusSnapshot>
+  startBreak(input: FocusTarget): Promise<FocusSnapshot>
+  updateFocusDurations(input: FocusTarget & { durations: FocusDurations }): Promise<FocusSnapshot>
   bootstrap(): Promise<Bootstrap>
   /** 订阅 main → renderer 的唯一事件通道；返回取消订阅函数 */
   onEvent(listener: (event: PetEvent) => void): () => void
@@ -364,24 +531,38 @@ export interface PetApi {
   setBubbleVisible(visible: boolean): Promise<void>
   /** 气泡实际矩形（内容区 DIP，viewport 坐标）；null = 隐藏（v1.2 minor） */
   setBubbleRegion(rect: PetRect | null): Promise<void>
+  /** 0.4.3：显式拖拽会话；位置由 main 读取 DIP 光标计算 */
+  dragBegin(input: DragBeginInput): Promise<DragBeginResult>
+  dragUpdate(input: DragUpdateInput): Promise<DragUpdateResult>
+  dragHeartbeat(input: DragHeartbeatInput): Promise<DragHeartbeatResult>
+  dragEnd(input: DragEndInput): Promise<DragEndResult>
+  /** 0.4.3 A3：提交当前可见层/矩阵快照；main 用 alpha 反查命中 */
+  sendHitMaskSnapshot(input: HitMaskSnapshotInput): Promise<HitMaskSnapshotResult>
 
   // 设置
   getSettings(): Promise<Settings>
   updateSettings(patch: SettingsPatch): Promise<Settings>
+  createBackup(): Promise<DataBackupResult>
+  inspectBackup(): Promise<BackupInspectionResult>
+  restoreBackupNew(token: string, cancel?: true): Promise<DataBackupResult>
 
   // 任务清单（v1.5 minor）
   listTasks(input: TasksListInput): Promise<TasksSnapshot>
-  createTask(input: TaskCreateInput): Promise<Task>
-  updateTask(input: TaskUpdateInput): Promise<Task>
-  toggleTask(input: TaskToggleInput): Promise<Task>
+  createTask(input: TaskCreateV4Input): Promise<TaskV4>
+  updateTask(input: TaskUpdateInput): Promise<TaskV4>
+  toggleTask(input: TaskToggleInput): Promise<TaskV4>
   deleteTask(id: string): Promise<void>
   getTaskStats(): Promise<TaskStats>
   /** 30 秒内恢复本进程中删除的任务，原 ID 与状态保持不变。 */
-  restoreTask(id: string): Promise<Task>
+  restoreTask(id: string): Promise<TaskV4>
   /** 仅宠物窗口可调用，打开或聚焦任务面板。 */
   openTasks(): Promise<void>
   /** 0.4：搁置/恢复任务；done 任务拒绝搁置。 */
-  setTaskArchived(input: { id: string; archived: boolean }): Promise<Task>
+  setTaskArchived(input: { id: string; archived: boolean }): Promise<TaskV4>
+  setTaskToday(input: TaskSetTodayInput): Promise<TaskV4>
+  logTask(id: string): Promise<TaskV4>
+  getJournalMonth(monthKey: string): Promise<JournalMonth>
+  getJournalDay(input: { dayKey: string; offset?: number; limit?: number }): Promise<JournalDayPage>
 
   // 项目（0.3.1b minor）
   listProjects(): Promise<Project[]>
@@ -389,6 +570,7 @@ export interface PetApi {
   updateProject(input: ProjectUpdateInput): Promise<Project>
   /** 仅允许删除空项目（无任务）；有任务时 reject。 */
   deleteProject(id: string): Promise<void>
+  reorderProjects(ids: string[]): Promise<void>
 
   // 独立打卡（0.4.0，IPC 2.0；无旧 checkin）
   listHabits(): Promise<HabitSnapshot[]>
@@ -401,6 +583,15 @@ export interface PetApi {
 
 export type {
   Bootstrap,
+  DragBeginInput,
+  DragBeginResult,
+  DragEndInput,
+  DragEndResult,
+  DragHeartbeatInput,
+  DragHeartbeatResult,
+  DragReason,
+  DragUpdateInput,
+  DragUpdateResult,
   Habit,
   HabitCheckin,
   HabitCheckinInput,
@@ -413,6 +604,9 @@ export type {
   HabitSchedule,
   HabitSnapshot,
   HabitUpdateInput,
+  HitMaskLayer,
+  HitMaskSnapshotInput,
+  HitMaskSnapshotResult,
   PetEvent,
   Project,
   ProjectCreateInput,

@@ -1,5 +1,5 @@
 /**
- * v1 冒烟：窗口存在 + `window.pet.bootstrap()` 返回契约 2.0 数据 + 设置读写 + 退出
+ * v1 冒烟：窗口存在 + `window.pet.bootstrap()` 返回契约 2.2 数据 + 设置读写 + 退出
  *
  * 这是「preload CJS 注入成功 + IPC 契约可用 + JSON 设置可写」的机器证据：
  * - 若 preload 生成 ESM / 引用了第三方 require，`window.pet` 为 undefined → 用例失败
@@ -14,6 +14,8 @@ import type { ElectronApplication, Page } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+
+import { prepareTaskIsolation } from './task-isolation'
 
 interface BootstrapLike {
   ipcVersion: string
@@ -56,6 +58,7 @@ function electronEnv(testAppData: string): Record<string, string> {
   }
   env['APPDATA'] = testAppData
   env['LOCALAPPDATA'] = testAppData
+  env['WHALE_050_DATA_ROOT'] = prepareTaskIsolation(testAppData)
   // DSH 环境变量 ELECTRON_RUN_AS_NODE=1 会让 Electron 以纯 Node 运行（无窗口）
   delete env['ELECTRON_RUN_AS_NODE']
   return env
@@ -135,7 +138,7 @@ test('① 窗口存在且可见', async () => {
   expect(viewport.h).toBe(400)
 })
 
-test('② window.pet.bootstrap() 返回契约 2.0 数据', async () => {
+test('② window.pet.bootstrap() 返回契约 3.2 数据', async () => {
   const result = await requirePage().evaluate(async (): Promise<BootstrapLike | null> => {
     // 页面上下文没有 DOM 类型（tsconfig.node 的 lib 为 ES2023），用 globalThis 取 preload 注入的 API
     const pet = (globalThis as unknown as { pet?: { bootstrap: () => Promise<BootstrapLike> } }).pet
@@ -149,7 +152,7 @@ test('② window.pet.bootstrap() 返回契约 2.0 数据', async () => {
   ).not.toBeNull()
   const bootstrap = result as BootstrapLike
 
-  expect(bootstrap.ipcVersion).toBe('2.0.0')
+  expect(bootstrap.ipcVersion).toBe('3.3.0')
   expect(typeof bootstrap.now).toBe('number')
   expect(bootstrap.spriteState).toBe('idle')
   // 契约 2.0：settings 含 reminderLeadMin（15）/customReminderLeadMin（默认 null）/hudScope（urgent）
@@ -228,7 +231,7 @@ test('④ 设置变更广播：updateSettings 后 renderer 收到 settings 事�
   expect(result, '设置变更必须广播到窗口（docs/16 反向同步）').toBe(true)
 })
 
-test('⑤ IPC 2.0 API 形状：新增 tasks:set-archived/habits×6，旧 tasks:checkin 彻底移除', async () => {
+test('⑤ IPC 3.2 API 形状：今日、日志、备份与既有 API 完整', async () => {
   const result = await requirePage().evaluate(async () => {
     const pet = (globalThis as unknown as { pet: Record<string, unknown> }).pet
     const keys = Object.keys(pet).sort()
@@ -244,13 +247,22 @@ test('⑤ IPC 2.0 API 形状：新增 tasks:set-archived/habits×6，旧 tasks:c
         'checkinHabit',
         'listHabitHistory',
       ].every((name) => typeof pet[name] === 'function'),
+      hasDrag: ['dragBegin', 'dragUpdate', 'dragHeartbeat', 'dragEnd'].every(
+        (name) => typeof pet[name] === 'function',
+      ),
+      hasHitMaskSnapshot: typeof pet['sendHitMaskSnapshot'] === 'function',
+      hasV4Tasks: ['setTaskToday', 'logTask', 'getJournalMonth', 'getJournalDay'].every(
+        (name) => typeof pet[name] === 'function',
+      ),
     }
   })
   expect(result.hasOldCheckin).toBe(false)
   expect(result.keys).not.toContain('checkinDay')
   expect(result.hasSetArchived).toBe(true)
   expect(result.hasHabits).toBe(true)
-  // 24 条旧 invoke 名称中仅删除 tasks:checkin；新增 archive+habits 后共 31
+  expect(result.hasDrag).toBe(true)
+  expect(result.hasHitMaskSnapshot).toBe(true)
+  expect(result.hasV4Tasks).toBe(true)
   for (const name of [
     'listTasks',
     'createTask',
@@ -263,7 +275,27 @@ test('⑤ IPC 2.0 API 形状：新增 tasks:set-archived/habits×6，旧 tasks:c
     'createProject',
     'updateProject',
     'deleteProject',
+    'reorderProjects',
+    'createBackup',
+    'inspectBackup',
+    'restoreBackupNew',
+    'getFocus',
+    'startFocus',
+    'pauseFocus',
+    'resumeFocus',
+    'stopFocus',
+    'startBreak',
+    'updateFocusDurations',
     'setTaskArchived',
+    'dragBegin',
+    'dragUpdate',
+    'dragHeartbeat',
+    'dragEnd',
+    'sendHitMaskSnapshot',
+    'setTaskToday',
+    'logTask',
+    'getJournalMonth',
+    'getJournalDay',
   ]) {
     expect(result.keys).toContain(name)
   }

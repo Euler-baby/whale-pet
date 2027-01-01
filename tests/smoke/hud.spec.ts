@@ -52,6 +52,8 @@ async function createTask(page: Page, input: TaskSeedInput): Promise<string> {
     const pet = (globalThis as unknown as { pet: PetApi }).pet
     const created = await pet.createTask({
       title: options.title,
+      clientRequestId: crypto.randomUUID(),
+      addToToday: false,
       ...(options.importance === undefined ? {} : { importance: options.importance }),
       ...(options.dueAt === undefined ? {} : { dueAt: options.dueAt }),
       ...(options.projectId === undefined ? {} : { projectId: options.projectId }),
@@ -67,13 +69,74 @@ async function toggleDone(page: Page, id: string): Promise<void> {
   }, id)
 }
 
+test('0.5.1 HUD 今日档随手动加入及移出实时变化', async ({ petApp, petPage }) => {
+  const opened = petApp.waitForEvent('window')
+  await petPage.evaluate(async () => {
+    const pet = (globalThis as unknown as { pet: PetApi }).pet
+    await pet.updateSettings({ hudScope: 'today' })
+    await pet.openTasks()
+  })
+  const page = await opened
+  const ids = await page.evaluate(async () => {
+    const pet = (globalThis as unknown as { pet: PetApi }).pet
+    const selected = await pet.createTask({
+      title: '今日普通任务',
+      clientRequestId: crypto.randomUUID(),
+      addToToday: true,
+    })
+    const outside = await pet.createTask({
+      title: '今日之外的紧急任务',
+      importance: 'urgent',
+      clientRequestId: crypto.randomUUID(),
+      addToToday: false,
+    })
+    return { selected: selected.id, outside: outside.id }
+  })
+  const todayHud = petPage.getByRole('region', { name: '今日任务 HUD' })
+  await expect(todayHud).toContainText('今日普通任务')
+  await expect(todayHud).not.toContainText('今日之外的紧急任务')
+  await page.evaluate(async ({ selected, outside }) => {
+    const pet = (globalThis as unknown as { pet: PetApi }).pet
+    await pet.setTaskToday({ id: selected, selected: false })
+    await pet.setTaskToday({ id: outside, selected: true })
+  }, ids)
+  await expect(todayHud).toContainText('今日之外的紧急任务')
+  await expect(todayHud).not.toContainText('今日普通任务')
+})
+
+test('0.5.2 HUD 在相同任务ID下刷新标题和项目名', async ({ petPage }) => {
+  const seeded = await petPage.evaluate(async () => {
+    const pet = (globalThis as unknown as { pet: PetApi }).pet
+    const project = await pet.createProject({ name: '原项目名' })
+    const task = await pet.createTask({
+      title: '原标题',
+      projectId: project.id,
+      importance: 'urgent',
+      clientRequestId: crypto.randomUUID(),
+      addToToday: true,
+    })
+    return { projectId: project.id, taskId: task.id }
+  })
+  const card = petPage.locator('.hud')
+  await expect(card).toContainText('原标题')
+  await expect(card).toContainText('原项目名')
+  await petPage.evaluate(async ({ projectId, taskId }) => {
+    const pet = (globalThis as unknown as { pet: PetApi }).pet
+    await pet.updateTask({ id: taskId, patch: { title: '新标题', dueAt: Date.now() + 60000 } })
+    await pet.updateProject({ id: projectId, patch: { name: '新项目名' } })
+  }, seeded)
+  await expect(card).toContainText('新标题', { timeout: 1000 })
+  await expect(card).toContainText('新项目名', { timeout: 1000 })
+  await expect(card).not.toContainText('原标题')
+})
+
 test('无紧急任务：不渲染 HUD，bootstrap.urgentTasks 为空，显示普通问候气泡', async ({
   petPage,
 }) => {
   await expect(hud(petPage)).toHaveCount(0)
 
   const bootstrap = await getBootstrap(petPage)
-  expect(bootstrap.ipcVersion).toBe('2.0.0')
+  expect(bootstrap.ipcVersion).toBe('3.3.0')
   expect(bootstrap.urgentTasks).toEqual({ tasks: [], total: 0, queued: 0 })
   expect(bootstrap.settings.hudScope).toBe('urgent')
   // HUD 空闲时保留常规问候气泡（8 秒自动消失，尽早断言）
@@ -99,6 +162,8 @@ test('1 条紧急：tasks-urgent 事件 + HUD 标题/剩余/打开按钮，点�
       title: 'HUD-紧急单条',
       importance: 'urgent',
       dueAt: Date.now() + 2 * 60 * 60_000,
+      clientRequestId: crypto.randomUUID(),
+      addToToday: false,
     })
     return eventPromise
   })
@@ -225,7 +290,13 @@ test('项目紧急任务：HUD 行显示「项目：名称」', async ({ petPage
   await petPage.evaluate(async () => {
     const pet = (globalThis as unknown as { pet: PetApi }).pet
     const project = await pet.createProject({ name: 'HUD项目' })
-    await pet.createTask({ title: 'HUD-项目紧急', projectId: project.id, importance: 'urgent' })
+    await pet.createTask({
+      title: 'HUD-项目紧急',
+      projectId: project.id,
+      importance: 'urgent',
+      clientRequestId: crypto.randomUUID(),
+      addToToday: false,
+    })
   })
 
   const card = hud(petPage)
@@ -308,7 +379,12 @@ test('提前量实际触发：reminderLeadMin=5 时提前窗口内弹醒目提�
   await petPage.evaluate(async () => {
     const pet = (globalThis as unknown as { pet: PetApi }).pet
     await pet.updateSettings({ reminderLeadMin: 5, hudScope: 'urgent' })
-    await pet.createTask({ title: 'HUD-提前量-5', dueAt: Date.now() + 3 * 60_000 })
+    await pet.createTask({
+      title: 'HUD-提前量-5',
+      dueAt: Date.now() + 3 * 60_000,
+      clientRequestId: crypto.randomUUID(),
+      addToToday: false,
+    })
   })
 
   // 等下一 tick（≤30s）：提前 5 分钟窗口内应弹「还有 N 分钟」。

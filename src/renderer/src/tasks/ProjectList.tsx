@@ -5,6 +5,7 @@
  *   “当前范围：活动/已完成/搁置”三项计数与未搁置任务预览（含已完成，按 sortTasks 排序）
  * - 新建/编辑走模态弹窗；删除资格看全部状态任务引用，不能因当前筛选为空而放行
  */
+import { useState } from 'react'
 import type { Project, Task, TaskViewCounts } from '@shared/types'
 
 import TaskRows from './TaskRows'
@@ -30,11 +31,14 @@ interface ProjectListProps {
   onEditProject: (project: Project) => void
   onDeleteProject: (project: Project) => void
   onOpenProject: (projectId: string) => void
+  onReorder: (ids: string[]) => void
   onToggleTask: (task: Task) => void
   onEditTask: (task: Task) => void
   onDeleteTask: (task: Task) => void
   onArchiveTask: (task: Task) => void
+  onLogTask: (task: Task) => void
   onRestoreTask: (task: Task) => void
+  onSetTodayTask: (task: Task, selected: boolean) => void
 }
 
 export default function ProjectList({
@@ -49,12 +53,29 @@ export default function ProjectList({
   onEditProject,
   onDeleteProject,
   onOpenProject,
+  onReorder,
   onToggleTask,
   onEditTask,
   onDeleteTask,
   onArchiveTask,
+  onLogTask,
   onRestoreTask,
+  onSetTodayTask,
 }: ProjectListProps) {
+  const [draggedId, setDraggedId] = useState<string | null>(null)
+  const [targetId, setTargetId] = useState<string | null>(null)
+
+  const moveProject = (id: string, target: string): void => {
+    if (busy || id === target) return
+    const ids = cards.map(({ project }) => project.id)
+    const from = ids.indexOf(id)
+    const to = ids.indexOf(target)
+    if (from < 0 || to < 0) return
+    ids.splice(from, 1)
+    ids.splice(to, 0, id)
+    onReorder(ids)
+  }
+
   if (loading) {
     return <p className="tasks__state">正在加载项目…</p>
   }
@@ -87,12 +108,53 @@ export default function ProjectList({
     <div className="project-list">
       <h2 className="section-title">我的项目 · {cards.length}</h2>
       <ul className="project-cards">
-        {cards.map(({ project, preview, counts }) => {
+        {cards.map(({ project, preview, counts }, index) => {
           const total = totals[project.id] ?? 0
           const cannotDelete = total > 0
           return (
-            <li key={project.id} className="project-card">
+            <li
+              key={project.id}
+              className={`project-card ${targetId === project.id && draggedId !== project.id ? 'project-card--drop-target' : ''}`}
+              onDragOver={(event) => {
+                if (draggedId === null || busy) return
+                event.preventDefault()
+                event.dataTransfer.dropEffect = 'move'
+                setTargetId(project.id)
+              }}
+              onDrop={(event) => {
+                if (draggedId === null) return
+                event.preventDefault()
+                moveProject(draggedId, project.id)
+                setDraggedId(null)
+                setTargetId(null)
+              }}
+            >
               <div className="project-card__head">
+                <button
+                  type="button"
+                  className="project-card__drag"
+                  title="拖动调整项目顺序，也可按上下方向键"
+                  aria-label={`拖动调整「${project.name}」顺序`}
+                  draggable={!busy}
+                  disabled={busy}
+                  onDragStart={(event) => {
+                    event.dataTransfer.effectAllowed = 'move'
+                    event.dataTransfer.setData('text/plain', project.id)
+                    setDraggedId(project.id)
+                  }}
+                  onDragEnd={() => {
+                    setDraggedId(null)
+                    setTargetId(null)
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+                    event.preventDefault()
+                    const target = cards[index + (event.key === 'ArrowUp' ? -1 : 1)]
+                    if (target) moveProject(project.id, target.project.id)
+                  }}
+                >
+                  <span aria-hidden="true">⠿</span>
+                </button>
                 <button
                   type="button"
                   className="project-card__open"
@@ -152,7 +214,9 @@ export default function ProjectList({
                     onEdit={onEditTask}
                     onDelete={onDeleteTask}
                     onArchive={onArchiveTask}
+                    onLog={onLogTask}
                     onRestore={onRestoreTask}
+                    onSetToday={onSetTodayTask}
                   />
                 ) : (
                   <p className="project-card__empty">

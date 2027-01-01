@@ -1,4 +1,4 @@
-import type { ElectronApplication, Page } from '@playwright/test'
+import type { ElectronApplication } from '@playwright/test'
 
 import type { SpriteState } from '../../src/shared/types'
 import { expect, test } from './fixtures'
@@ -13,37 +13,24 @@ async function setState(app: ElectronApplication, state: SpriteState): Promise<v
   }, state)
 }
 
-async function imageReady(page: Page, extension: 'webp' | 'png'): Promise<void> {
-  const image = page.locator('.pet-sprite__image')
-  await expect(image).toHaveAttribute('src', new RegExp(`\\.${extension}$`))
-  await expect
-    .poll(() =>
-      image.evaluate((element) => {
-        const image = element as unknown as {
-          complete: boolean
-          naturalWidth: number
-          naturalHeight: number
-        }
-        return image.complete && image.naturalWidth === 480 && image.naturalHeight === 480
-      }),
-    )
-    .toBe(true)
-}
-
-test('三态精灵可解码、命中盒固定，减少动态效果切静态并停止CSS动画', async ({ petApp, petPage }) => {
+/**
+ * 0.4.3 A3 起精灵由 ControlledPetSprite 用 Canvas 绘制，并逐帧发送 hit-mask 快照。
+ * 不再有 `<img class="pet-sprite__image">`；这里验证画布就绪/命中盒/静态模式切换。
+ */
+test('三态精灵画布就绪、命中盒固定，减少动态切静态并停止 CSS 动画', async ({ petApp, petPage }) => {
   await petPage.emulateMedia({ reducedMotion: 'no-preference' })
+  const sprite = petPage.locator('.pet-sprite')
+  await expect(sprite).toHaveAttribute('data-hit-mask-ready', 'true', { timeout: 20_000 })
+  await expect(sprite).toHaveAttribute('data-static', 'false')
+  await expect(petPage.locator('.controlled-pet__canvas')).toBeVisible()
+
   for (const state of ['idle', 'happy', 'sleepy'] as const) {
     await setState(petApp, state)
     await expect(petPage.locator(`.pet-sprite--${state}`)).toHaveCount(1)
-    await imageReady(petPage, 'webp')
-    expect(await petPage.locator('.pet-sprite').boundingBox()).toEqual({
-      x: 40,
-      y: 4,
-      width: 240,
-      height: 240,
-    })
+    expect(await sprite.boundingBox()).toEqual({ x: 40, y: 4, width: 240, height: 240 })
     await petPage.emulateMedia({ reducedMotion: 'reduce' })
-    await imageReady(petPage, 'png')
+    await expect(sprite).toHaveAttribute('data-static', 'true')
+    await expect(petPage.locator('.controlled-pet__canvas')).toBeVisible()
     const animation = await petPage.locator('.pet-sprite__body').evaluate((element) => {
       const view = globalThis as unknown as {
         getComputedStyle: (element: unknown) => { animationName: string }
@@ -54,60 +41,42 @@ test('三态精灵可解码、命中盒固定，减少动态效果切静态并�
     await petPage.emulateMedia({ reducedMotion: 'no-preference' })
   }
 
-  // Eliminate CSS movement as a false positive: only WebP frame changes may
-  // change these screenshots. Sleepy frames last 900ms, avoiding idle's short blink.
-  const css = await petPage.addStyleTag({
-    content:
-      '.pet-sprite__body { animation: none !important; } .bubble-area { visibility: hidden !important; }',
-  })
-  try {
-    await imageReady(petPage, 'webp')
-    const first = await petPage.locator('.pet-sprite').screenshot()
-    await expect
-      .poll(async () => !first.equals(await petPage.locator('.pet-sprite').screenshot()), {
-        timeout: 6000,
-        intervals: [200, 300, 400],
-      })
-      .toBe(true)
-  } finally {
-    await css.evaluate((element) => element.remove())
-  }
+  // 正常动态模式下画布逐帧变化（静置 idle 也应有呼吸/眨眼帧变化）
+  await petPage.emulateMedia({ reducedMotion: 'no-preference' })
+  const first = await sprite.screenshot()
+  await expect
+    .poll(async () => !first.equals(await sprite.screenshot()), {
+      timeout: 8_000,
+      intervals: [200, 300, 400],
+    })
+    .toBe(true)
 })
 
-test('图片失败后切静态可恢复，隐藏窗口暂停并在显示后继续', async ({ petApp, petPage }) => {
+test('隐藏窗口暂停为静态帧，显示后恢复动态画布', async ({ petApp, petPage }) => {
+  const sprite = petPage.locator('.pet-sprite')
   await petPage.emulateMedia({ reducedMotion: 'no-preference' })
-  await imageReady(petPage, 'webp')
-  await petPage.locator('.pet-sprite__image').dispatchEvent('error')
-  await expect(petPage.locator('.pet-sprite__fallback')).toHaveCount(1)
-  await petPage.emulateMedia({ reducedMotion: 'reduce' })
-  await imageReady(petPage, 'png')
-  await expect(petPage.locator('.pet-sprite__fallback')).toHaveCount(0)
-  await petPage.emulateMedia({ reducedMotion: 'no-preference' })
-  await imageReady(petPage, 'webp')
+  await expect(sprite).toHaveAttribute('data-hit-mask-ready', 'true', { timeout: 20_000 })
+  await expect(sprite).toHaveAttribute('data-static', 'false')
 
   try {
-    await petApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.hide())
-    expect(
-      await petApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.isVisible()),
-    ).toBe(false)
+    await petApp.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()
+        .find((win) => win.webContents.getURL().endsWith('/index.html'))
+        ?.hide(),
+    )
+    await expect(sprite).toHaveAttribute('data-static', 'true')
     await expect(petPage.locator('.pet-sprite__body')).toHaveAttribute(
       'data-animation-paused',
       'true',
     )
-    await imageReady(petPage, 'png')
-    const playState = await petPage.locator('.pet-sprite__body').evaluate((element) => {
-      const view = globalThis as unknown as {
-        getComputedStyle: (element: unknown) => { animationPlayState: string }
-      }
-      return view.getComputedStyle(element).animationPlayState
-    })
-    expect(playState).toBe('paused')
+    await expect(petPage.locator('.controlled-pet__canvas')).toBeVisible()
   } finally {
-    await petApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.show())
+    await petApp.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()
+        .find((win) => win.webContents.getURL().endsWith('/index.html'))
+        ?.show(),
+    )
   }
-  await expect(petPage.locator('.pet-sprite__body')).toHaveAttribute(
-    'data-animation-paused',
-    'false',
-  )
-  await imageReady(petPage, 'webp')
+  await expect(sprite).toHaveAttribute('data-static', 'false')
+  await expect(petPage.locator('.controlled-pet__canvas')).toBeVisible()
 })

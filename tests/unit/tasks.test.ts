@@ -599,6 +599,18 @@ describe('HUD 候选（0.4：搁置排除）', () => {
     ).toBe(false)
   })
 
+  it('今日 HUD 仅选中手动加入今日的活动任务（包含跨日延续）', () => {
+    const selected = { ...makeTask({ id: 'selected' }), todaySelectedAt: NOW - DAY }
+    const urgentOutside = { ...makeTask({ importance: 'urgent' }), todaySelectedAt: null }
+    const archived = { ...selected, id: 'archived', archivedAt: NOW }
+    const done = { ...selected, id: 'done', status: 'done' as const }
+    expect(
+      selectHudTasks([selected, urgentOutside, archived, done], [], 'today', NOW).tasks.map(
+        (task) => task.id,
+      ),
+    ).toEqual(['selected'])
+  })
+
   it('selectHudTasks：排序/项目名/最多 3 条 + total', () => {
     const projects = [makeProject({ id: 'proj-1', name: '项目一' })]
     const tasks = [

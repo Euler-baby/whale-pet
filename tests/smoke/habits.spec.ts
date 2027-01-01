@@ -354,7 +354,8 @@ test('⑩ 减少动态效果：打卡成功保存且使用静态图（不播动�
   await card.getByRole('button', { name: '打卡「减少动态打卡」' }).click()
   await expect(card.locator('.habit-card__done')).toHaveText('本周期已打卡')
   await expect(petPage.locator('.pet-sprite')).toHaveAttribute('data-static', 'true')
-  await expect(petPage.locator('.pet-sprite__image')).toHaveAttribute('src', /\.png$/)
+  // A3 ControlledPetSprite 静态模式由 Canvas 绘制首帧（不再有 `.pet-sprite__image`）
+  await expect(petPage.locator('.controlled-pet__canvas')).toBeVisible()
   await petPage.emulateMedia({ reducedMotion: 'no-preference' })
 
   const snapshot = await habitSnapshot(page, '减少动态打卡')

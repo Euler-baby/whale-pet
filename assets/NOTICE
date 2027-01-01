@@ -7,3 +7,5 @@ whale-girl-v1与whale-girl-actions-v1角色图片为AI参考生成、机械加�
 whale-girl-actions-v1保留图集、逐帧文件、提示词和build.cjs；重建素材需另装sharp，可通过WHALE_SHARP_PATH指定。常规构建使用已生成的PNG/WebP，无须重建素材。
 
 whale-girl-rig-v1为未启用的分层实验规格，运行时仍使用整图动画。
+
+assets/hit-masks 下的基础帧与透明度数据由上述角色素材生成，沿用相同权利边界。

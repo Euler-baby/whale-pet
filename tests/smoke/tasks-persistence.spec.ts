@@ -1,8 +1,8 @@
 /**
- * 任务/项目/习惯持久化与提醒冒烟（0.4.0，契约 2.0；tasks.json v3）
+ * 任务/项目/习惯持久化与提醒冒烟（0.5.0，契约 3.0；隔离 tasks.json v4）
  *
  * 覆盖：真正退出并重启主进程后，编辑/完成/搁置/删除撤销缓存/习惯打卡的持久化；
- * tasks.json v3 形状（无顶层 checkins、habits/habitCheckins 落盘、migration=null）；
+ * tasks.json v4 形状（taskEvents、habits/habitCheckins 落盘、migration=null）；
  * 项目/项目任务重启保留；隐藏窗口跳过提醒、显示后补发的 DND 保护。
  *
  * 本机 DSH 沙箱内 Electron 无法启动（spawn EPERM），由宿主执行 `pnpm smoke`。
@@ -15,6 +15,7 @@ import { join, resolve } from 'node:path'
 
 import type { PetApi } from '../../src/shared/ipc'
 import type { Task } from '../../src/shared/types'
+import { prepareTaskIsolation } from './task-isolation'
 
 function isolatedEnv(profile: string): Record<string, string> {
   const env: Record<string, string> = {}
@@ -23,6 +24,7 @@ function isolatedEnv(profile: string): Record<string, string> {
   }
   env['APPDATA'] = profile
   env['LOCALAPPDATA'] = profile
+  env['WHALE_050_DATA_ROOT'] = prepareTaskIsolation(profile)
   delete env['ELECTRON_RUN_AS_NODE']
   delete env['ELECTRON_RENDERER_URL']
   delete env['WHALE_PET_HIT_TRACE']
@@ -50,9 +52,10 @@ async function addTaskViaComposer(page: Page, title: string): Promise<void> {
   await expect(panel).not.toBeVisible()
 }
 
-test('真正退出并重启：编辑/完成/搁置/习惯打卡持久化，撤销缓存不跨进程；tasks.json v3 落盘', async () => {
+test('真正退出并重启：编辑/完成/搁置/习惯打卡持久化，撤销缓存不跨进程；tasks.json v4 落盘', async () => {
   test.setTimeout(150_000)
   const profile = await mkdtemp(join(tmpdir(), 'whale-pet-tasks-restart-'))
+  const taskRoot = prepareTaskIsolation(profile)
   const env = isolatedEnv(profile)
   let application: ElectronApplication | undefined
   const launch = () =>
@@ -110,7 +113,11 @@ test('真正退出并重启：编辑/完成/搁置/习惯打卡持久化，撤�
     // 4) 删除后不应跨进程撤销
     const removedId = await page.evaluate(async () => {
       const api = (globalThis as unknown as { pet: PetApi }).pet
-      const removed = await api.createTask({ title: '删除后不应复活' })
+      const removed = await api.createTask({
+        title: '删除后不应复活',
+        clientRequestId: crypto.randomUUID(),
+        addToToday: false,
+      })
       await api.deleteTask(removed.id)
       return removed.id
     })
@@ -127,16 +134,17 @@ test('真正退出并重启：编辑/完成/搁置/习惯打卡持久化，撤�
     const firstPid = application.process().pid
     await application.close()
     application = undefined
-    const disk = JSON.parse(await readFile(join(profile, 'tasks.json'), 'utf8')) as {
+    const disk = JSON.parse(await readFile(join(taskRoot, 'tasks.json'), 'utf8')) as {
       version: number
       tasks: Task[]
       projects: unknown[]
       habits: Array<{ id: string }>
       habitCheckins: Array<{ habitId: string }>
+      taskEvents: unknown[]
       migration: unknown
     }
-    // v3：无顶层 checkins；migration 为新安装 null；习惯与打卡同文件落盘
-    expect(disk.version).toBe(3)
+    // v4：无顶层 checkins；任务事件、习惯与打卡共用同一隔离原子文件
+    expect(disk.version).toBe(4)
     expect(disk).not.toHaveProperty('checkins')
     expect(disk.migration).toBeNull()
     // 落盘顺序为插入顺序，与 listTasks 排序无关：按 ID 对内容
@@ -148,6 +156,7 @@ test('真正退出并重启：编辑/完成/搁置/习惯打卡持久化，撤�
     expect(disk.projects).toEqual([])
     expect(disk.habits).toHaveLength(1)
     expect(disk.habitCheckins).toHaveLength(1)
+    expect(disk.taskEvents.length).toBeGreaterThan(0)
     expect(disk.habitCheckins[0]?.habitId).toBe(disk.habits[0]?.id)
 
     application = await launch()
@@ -186,9 +195,10 @@ test('真正退出并重启：编辑/完成/搁置/习惯打卡持久化，撤�
   }
 })
 
-test('真正重启后项目/项目任务/完成状态保留，tasks.json v3 projects 落盘', async () => {
+test('真正重启后项目/项目任务/完成状态保留，tasks.json v4 projects 落盘', async () => {
   test.setTimeout(150_000)
   const profile = await mkdtemp(join(tmpdir(), 'whale-pet-projects-restart-'))
+  const taskRoot = prepareTaskIsolation(profile)
   const env = isolatedEnv(profile)
   let application: ElectronApplication | undefined
   const launch = () =>
@@ -205,8 +215,18 @@ test('真正重启后项目/项目任务/完成状态保留，tasks.json v3 proj
     const seeded = await page.evaluate(async () => {
       const api = (globalThis as unknown as { pet: PetApi }).pet
       const project = await api.createProject({ name: '重启项目', note: '重启后仍在' })
-      const todo = await api.createTask({ title: '项目任务-未完成', projectId: project.id })
-      const done = await api.createTask({ title: '项目任务-已完成', projectId: project.id })
+      const todo = await api.createTask({
+        title: '项目任务-未完成',
+        projectId: project.id,
+        clientRequestId: crypto.randomUUID(),
+        addToToday: false,
+      })
+      const done = await api.createTask({
+        title: '项目任务-已完成',
+        projectId: project.id,
+        clientRequestId: crypto.randomUUID(),
+        addToToday: false,
+      })
       await api.toggleTask({ id: done.id, done: true })
       return { projectId: project.id, todoId: todo.id, doneId: done.id }
     })
@@ -221,12 +241,12 @@ test('真正重启后项目/项目任务/完成状态保留，tasks.json v3 proj
     expect(before.projects.map((project) => project.name)).toEqual(['重启项目'])
     expect(before.tasks.map((task) => task.title)).toEqual(['项目任务-未完成', '项目任务-已完成'])
 
-    const disk = JSON.parse(await readFile(join(profile, 'tasks.json'), 'utf8')) as {
+    const disk = JSON.parse(await readFile(join(taskRoot, 'tasks.json'), 'utf8')) as {
       version: number
       projects: Array<{ id: string; name: string; note: string | null }>
       tasks: Task[]
     }
-    expect(disk.version).toBe(3)
+    expect(disk.version).toBe(4)
     expect(disk.projects).toEqual([
       expect.objectContaining({ id: seeded.projectId, name: '重启项目', note: '重启后仍在' }),
     ])
@@ -316,7 +336,15 @@ test('隐藏超过一次提醒 tick 不消费任务；显示后真实到期气�
     await expect(pet.locator('.pet-sprite')).toHaveCount(1)
     const id = await pet.evaluate(async () => {
       const api = (globalThis as unknown as { pet: PetApi }).pet
-      return (await api.createTask({ title: '真实隐藏后补发提醒', dueAt: Date.now() - 60_000 })).id
+      return (
+        await api.createTask({
+          title: '真实隐藏后补发提醒',
+          category: 'study',
+          dueAt: Date.now() - 60_000,
+          clientRequestId: crypto.randomUUID(),
+          addToToday: false,
+        })
+      ).id
     })
     await pet.waitForTimeout(31_000)
     const hidden = await pet.evaluate(async () => {
@@ -337,6 +365,8 @@ test('隐藏超过一次提醒 tick 不消费任务；显示后真实到期气�
     await action.click()
     const page = await opened
     await expect(page.getByRole('heading', { name: '任务清单', exact: true })).toBeVisible()
+    // 截止提醒不自动加入今日；提醒入口打开后切到全部查看该任务。
+    await page.getByRole('tab', { name: '全部', exact: true }).click()
     await expect(page.locator('.task-item__title')).toHaveText('真实隐藏后补发提醒')
     const saved = await page.evaluate(() =>
       (globalThis as unknown as { pet: PetApi }).pet.listTasks({ scope: 'all' }),

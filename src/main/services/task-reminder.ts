@@ -9,7 +9,7 @@
  *   `task.reminderState`；due 消费时补齐 soon，防止回拨后补发；改提前量不清消费标记
  * - 宠物窗隐藏 → 不处理也不消费，显示后按当前阶段补发
  * - 每 tick 先刷新 HUD（状态变化推送 + HUD 空闲时发汇总）
- * - 紧急任务：只更新 HUD，不弹普通气泡（消费但仍算已处理）
+ * - HUD 范围内的紧急任务：只更新 HUD，不弹普通气泡（消费但仍算已处理）
  * - 普通任务 23:00–07:00 免打扰：静默消费，不弹/不排队，DND 结束不重放
  * - HUD 活跃 → 先消费成功再入队；HUD 空闲 → 弹泡成功才消费
  * - 发送成功但消费落盘失败：本进程用临时锁阻止重复发送，之后每 tick 只重试落盘；
@@ -20,6 +20,7 @@ import { isDndActive } from '@shared/rules'
 import {
   dueReminderFor,
   effectiveReminderLeadMinutes,
+  isHudCandidate,
   reminderText,
   TASK_DND_END,
   TASK_DND_START,
@@ -150,8 +151,8 @@ export function createTaskReminder(deps: TaskReminderDeps): TaskReminder {
         // 临时锁：该阶段已投递但消费未落盘，跳过本任务（不重发），不影响其他任务
         if (isLocked(task, phase)) continue
 
-        // 紧急任务不弹气泡：HUD 已承载，只消费（到期时仅更新 HUD）
-        if (task.importance === 'urgent') {
+        // HUD 已承载的紧急任务只消费；当前范围外的紧急任务仍可提醒。
+        if (task.importance === 'urgent' && isHudCandidate(task, settings.hudScope, now)) {
           consumeOrLock(task, phase, now)
           return
         }

@@ -5,7 +5,7 @@
  * 避免 IME/焦点问题（docs/05 §2、experiments #12）。
  *
  * 复用同一 preload（window.pet），但 IPC sender 校验按窗口角色白名单：
- * 设置窗只允许 app:bootstrap / settings:get / settings:update / window:reset-position。
+ * 设置窗只允许 app:bootstrap / settings:get / settings:update / window:reset-position 和备份三项。
  */
 import { join } from 'node:path'
 

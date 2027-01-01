@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
+import { prepareTaskIsolation } from './task-isolation'
+
 test('隐藏启动完成后仍不显示；显式显示及关闭隐藏均可恢复', async () => {
   const profile = await mkdtemp(join(tmpdir(), 'whale-pet-startup-'))
   let application: ElectronApplication | null = null
@@ -13,6 +15,7 @@ test('隐藏启动完成后仍不显示；显式显示及关闭隐藏均可恢�
   }
   env['APPDATA'] = profile
   env['LOCALAPPDATA'] = profile
+  env['WHALE_050_DATA_ROOT'] = prepareTaskIsolation(profile)
   delete env['ELECTRON_RUN_AS_NODE']
   try {
     application = await electron.launch({

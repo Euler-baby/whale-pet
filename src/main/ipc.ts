@@ -1,5 +1,5 @@
 /**
- * IPC 注册 · Agent-Main（契约 2.0 / ADR-0004）
+ * IPC 注册 · Agent-Main（契约 3.1 / ADR-0004）
  *
  * 硬规则：
  * 1. 全部 `ipcMain.handle`（不用 send/on 传业务请求）
@@ -7,12 +7,12 @@
  * 3. 校验 sender 必须是受信窗口，并按 pet/settings/tasks 角色限制通道
  * 4. 未实现的能力不注册通道（契约里没有），不返回假数据
  *
- * 契约 2.0（0.4.0）共 31 个 invoke + 1 event：
- * app:bootstrap、window×9、settings×2、tasks×9、projects×4、habits×6。
- * 破坏性变更：删除 `pet:tasks:checkin`（旧整体打卡）与 TaskStats 旧打卡字段；
- * habits 完全独立于任务/项目/HUD/提醒，不写 tasks-changed（docs/35 §3.3、§6.4）。
+ * 契约 3.3（0.6.0）共 51 个 invoke + 1 event；今日、日志、项目排序仅任务窗可用。
+ * 0.5.2 的备份/预检/恢复仅设置窗可用。
  */
-import { ipcMain } from 'electron'
+import type { FocusTimer } from './services/focus-timer'
+import { dialog, ipcMain } from 'electron'
+import { randomUUID } from 'node:crypto'
 import type { IpcMainInvokeEvent } from 'electron'
 
 import type { z } from 'zod'
@@ -20,20 +20,24 @@ import type { z } from 'zod'
 import { IPC, IPC_INPUT_SCHEMAS } from '@shared/ipc'
 import type { IpcChannel, IpcInput, IpcInvokeChannel, IpcOutput } from '@shared/ipc'
 import { IPC_VERSION } from '@shared/ipc-version'
-import type { TaskStore } from '@shared/tasks'
 import type { Bootstrap, SettingsPatch } from '@shared/types'
 
 import { applyAutostart, isAutostartSupported } from './platform/autostart'
 import { broadcastSettings } from './settings-events'
+import type { DataBackup } from './services/data-backup'
 import type { SettingsStore } from './services/settings-store'
+import type { TaskStoreV4 } from './services/task-store-v4'
 import { shouldInvalidateQueuedBeforeUpdate } from './services/task-hud'
 import type { TaskHud } from './services/task-hud'
 import { celebrateHabitCheckin, notifyHabitsChanged, notifyTasksChanged } from './task-events'
 import { refreshTrayMenu } from './tray'
 import {
+  beginDrag,
+  endDrag,
   getClickThrough,
   getPlacement,
   getPetWindow,
+  heartbeatDrag,
   moveBy,
   resetPosition,
   setBubbleRegion,
@@ -41,6 +45,8 @@ import {
   setClickThrough,
   setVisible,
   showPetContextMenu,
+  submitHitMaskSnapshot,
+  updateDrag,
 } from './windows/pet-window'
 import { getSettingsWindow } from './windows/settings-window'
 import { createTasksWindow, getTasksWindow } from './windows/tasks-window'
@@ -57,20 +63,48 @@ export class IpcSenderRejectedError extends Error {
 
 type SenderRole = 'pet' | 'settings' | 'tasks'
 
-/** 设置窗只能访问这 4 个通道（最小权限；0.4 不扩大） */
+/** 任务编排、日志、项目排序只属于任务窗；宠物窗不得绕过任务 UI 调用。 */
+export const PET_ROLE_DENIED_CHANNELS: ReadonlySet<IpcInvokeChannel> = new Set<IpcInvokeChannel>([
+  IPC.focusStart,
+  IPC.focusPause,
+  IPC.focusResume,
+  IPC.focusStop,
+  IPC.focusStartBreak,
+  IPC.focusUpdateDurations,
+  IPC.tasksSetToday,
+  IPC.tasksLog,
+  IPC.journalMonth,
+  IPC.journalDay,
+  IPC.projectsReorder,
+  IPC.backupCreate,
+  IPC.backupInspect,
+  IPC.backupRestoreNew,
+])
+
+/** 设置窗允许 bootstrap、设置、位置重置及本地备份操作。 */
 const SETTINGS_ROLE_CHANNELS: ReadonlySet<IpcInvokeChannel> = new Set<IpcInvokeChannel>([
   IPC.appBootstrap,
   IPC.settingsGet,
   IPC.settingsUpdate,
   IPC.windowResetPosition,
+  IPC.backupCreate,
+  IPC.backupInspect,
+  IPC.backupRestoreNew,
 ])
 
 /**
- * 任务清单窗：app:bootstrap + 任务数据通道（8 条，已删除旧 tasks:checkin）
- * + 项目 CRUD（4）+ 独立打卡（6）。仍不能调用 tasks:open 或窗口控制。
+ * 任务清单窗：app:bootstrap + 任务数据/日志 + 项目 CRUD + 独立打卡。
+ * 仍不能调用 tasks:open 或窗口控制。
  */
 const TASK_ROLE_CHANNELS: ReadonlySet<IpcInvokeChannel> = new Set<IpcInvokeChannel>([
   IPC.appBootstrap,
+  IPC.focusGet,
+  IPC.focusStart,
+  IPC.focusPause,
+  IPC.focusResume,
+  IPC.focusStop,
+  IPC.focusStartBreak,
+  IPC.focusUpdateDurations,
   IPC.tasksList,
   IPC.tasksCreate,
   IPC.tasksUpdate,
@@ -79,10 +113,15 @@ const TASK_ROLE_CHANNELS: ReadonlySet<IpcInvokeChannel> = new Set<IpcInvokeChann
   IPC.tasksStats,
   IPC.tasksRestore,
   IPC.tasksSetArchived,
+  IPC.tasksSetToday,
+  IPC.tasksLog,
+  IPC.journalMonth,
+  IPC.journalDay,
   IPC.projectsList,
   IPC.projectsCreate,
   IPC.projectsUpdate,
   IPC.projectsDelete,
+  IPC.projectsReorder,
   IPC.habitsList,
   IPC.habitsCreate,
   IPC.habitsUpdate,
@@ -132,6 +171,9 @@ let registered = false
 function assertTrustedSender(event: IpcMainInvokeEvent, channel: IpcInvokeChannel): void {
   const role = resolveSenderRole(event.sender.id)
   if (role === null) throw new IpcSenderRejectedError(event.sender.id, channel)
+  if (role === 'pet' && PET_ROLE_DENIED_CHANNELS.has(channel)) {
+    throw new IpcSenderRejectedError(event.sender.id, channel)
+  }
   if (role === 'settings' && !SETTINGS_ROLE_CHANNELS.has(channel)) {
     throw new IpcSenderRejectedError(event.sender.id, channel)
   }
@@ -140,7 +182,7 @@ function assertTrustedSender(event: IpcMainInvokeEvent, channel: IpcInvokeChanne
   }
 }
 
-function buildBootstrap(settingsStore: SettingsStore, hud: TaskHud): Bootstrap {
+function buildBootstrap(settingsStore: SettingsStore, hud: TaskHud, focus: FocusTimer): Bootstrap {
   // 任务文件处于保护错误态时 getTasks 会 throw：bootstrap 仍必须可用，
   // 否则桌宠/任务窗连错误提示都加载不出来（main 仍拒绝一切任务写入）。
   let urgentTasks: Bootstrap['urgentTasks']
@@ -160,14 +202,17 @@ function buildBootstrap(settingsStore: SettingsStore, hud: TaskHud): Bootstrap {
     clickThrough: getClickThrough(),
     placement: getPlacement(),
     urgentTasks,
+    focus: focus.snapshot(),
   }
 }
 
 /** 注册全部契约通道；重复调用幂等（避免 electron-vite 重载时重复 handle 报错） */
 export function registerIpcHandlers(deps: {
   settings: SettingsStore
-  tasks: TaskStore
+  tasks: TaskStoreV4
   hud: TaskHud
+  backup: DataBackup
+  focus: FocusTimer
 }): void {
   if (registered) return
   registered = true
@@ -204,7 +249,16 @@ export function registerIpcHandlers(deps: {
   }
 
   // app
-  handle(IPC.appBootstrap, () => buildBootstrap(deps.settings, deps.hud))
+  handle(IPC.appBootstrap, () => buildBootstrap(deps.settings, deps.hud, deps.focus))
+  handle(IPC.focusGet, () => deps.focus.tick())
+  handle(IPC.focusStart, (input) => deps.focus.command('start', input))
+  handle(IPC.focusPause, (input) => deps.focus.command('pause', input))
+  handle(IPC.focusResume, (input) => deps.focus.command('resume', input))
+  handle(IPC.focusStop, (input) => deps.focus.command('stop', input))
+  handle(IPC.focusStartBreak, (input) => deps.focus.command('start-break', input))
+  handle(IPC.focusUpdateDurations, (input) =>
+    deps.focus.command('configure', input, input.durations),
+  )
 
   // 窗口（v1 单窗口；多窗口时改为 sender 推导目标窗口）
   handle(IPC.windowSetClickThrough, (input) => {
@@ -231,6 +285,15 @@ export function registerIpcHandlers(deps: {
     setBubbleRegion(input.rect)
   })
 
+  // 拖拽会话（0.4.3 契约 2.1）：仅 pet 角色（tasks/settings 白名单未包含）。
+  // 坐标/阈值/物理按键由 main 决定；旧 window:move-by 在会话存活期间拒绝。
+  handle(IPC.windowDragBegin, (input) => beginDrag(input.clientGestureId))
+  handle(IPC.windowDragUpdate, (input) => updateDrag(input))
+  handle(IPC.windowDragHeartbeat, (input) => heartbeatDrag(input))
+  handle(IPC.windowDragEnd, (input) => endDrag(input))
+  // A3（契约 2.2）：仅 pet 角色；只收 frameId/matrix/opacity，非法/未知帧返回冻结 reason。
+  handle(IPC.windowHitMaskSnapshot, (input) => submitHitMaskSnapshot(input))
+
   // 设置（JSON 持久化；自启写入 HKCU Run，dev/portable 返回 false）
   handle(IPC.settingsGet, () => deps.settings.get())
   handle(IPC.settingsUpdate, (input) => {
@@ -250,7 +313,86 @@ export function registerIpcHandlers(deps: {
     return next
   })
 
-  // 任务清单（JSON v3 持久化，main 单写者）：list 把 view/category/viewScope 交给 store
+  // A single in-flight native dialog or operation; a preflight snapshot is bound to its sender.
+  let backupBusy = false
+  let inspected: {
+    token: string
+    senderId: number
+    expiresAt: number
+    value: ReturnType<DataBackup['inspect']>
+  } | null = null
+  let inspectionTimer: ReturnType<typeof setTimeout> | null = null
+  const clearInspection = (): void => {
+    inspected = null
+    if (inspectionTimer !== null) clearTimeout(inspectionTimer)
+    inspectionTimer = null
+  }
+  const backupExclusive = async <T>(operation: () => Promise<T>): Promise<T> => {
+    if (backupBusy) throw new Error('已有备份或恢复操作正在进行')
+    backupBusy = true
+    try {
+      return await operation()
+    } finally {
+      backupBusy = false
+    }
+  }
+  const chooseBackupDirectory = async (title: string): Promise<string | null> => {
+    const window = getSettingsWindow()
+    if (!window || window.isDestroyed()) throw new Error('设置窗口已关闭')
+    const selection = await dialog.showOpenDialog(window, {
+      title,
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    return selection.canceled || window.isDestroyed() ? null : (selection.filePaths[0] ?? null)
+  }
+  handle(IPC.backupCreate, () =>
+    backupExclusive(async () => {
+      clearInspection()
+      const directory = await chooseBackupDirectory('选择备份保存目录')
+      return directory === null
+        ? { status: 'cancelled' as const }
+        : { status: 'ok' as const, summary: await deps.backup.create(directory) }
+    }),
+  )
+  handle(IPC.backupInspect, (_input, event) =>
+    backupExclusive(async () => {
+      clearInspection()
+      const directory = await chooseBackupDirectory('选择要恢复的备份目录')
+      if (directory === null) return { status: 'cancelled' as const }
+      const value = deps.backup.inspect(directory)
+      const token = randomUUID()
+      inspected = { token, senderId: event.sender.id, expiresAt: Date.now() + 300_000, value }
+      inspectionTimer = setTimeout(clearInspection, 300_000)
+      inspectionTimer.unref()
+      return { status: 'ok' as const, token, summary: value.summary }
+    }),
+  )
+  handle(IPC.backupRestoreNew, (input, event) =>
+    backupExclusive(async () => {
+      const candidate = inspected
+      if (
+        !candidate ||
+        candidate.token !== input.token ||
+        candidate.senderId !== event.sender.id ||
+        candidate.expiresAt <= Date.now()
+      )
+        throw new Error('备份预检已失效，请重新选择备份')
+      clearInspection()
+      if (input.cancel) return { status: 'cancelled' as const }
+      const directory = await chooseBackupDirectory('选择新便携数据目录的父文件夹')
+      if (directory === null) return { status: 'cancelled' as const }
+      return {
+        status: 'ok' as const,
+        summary: await deps.backup.restore(
+          directory,
+          candidate.value.summary.directory,
+          candidate.value.snapshot,
+        ),
+      }
+    }),
+  )
+
+  // 任务清单（JSON v4 持久化，main 单写者）：list 把 view/category/viewScope 交给 store
   handle(IPC.tasksList, (input) => deps.tasks.getSnapshot(input, Date.now()))
   handle(IPC.tasksCreate, (input) => {
     const task = deps.tasks.create(input, Date.now())
@@ -297,6 +439,20 @@ export function registerIpcHandlers(deps: {
     refreshHud(task.id)
     return task
   })
+  handle(IPC.tasksSetToday, (input) => {
+    const task = deps.tasks.setToday(input, Date.now())
+    notifyTasksChanged()
+    refreshHud(task.id)
+    return task
+  })
+  handle(IPC.tasksLog, (input) => {
+    const task = deps.tasks.log(input.id, Date.now())
+    notifyTasksChanged()
+    refreshHud(task.id)
+    return task
+  })
+  handle(IPC.journalMonth, (input) => deps.tasks.getJournalMonth(input.monthKey, Date.now()))
+  handle(IPC.journalDay, (input) => deps.tasks.getJournalDay(input, Date.now()))
   handle(IPC.tasksOpen, () => {
     createTasksWindow()
   })
@@ -314,6 +470,10 @@ export function registerIpcHandlers(deps: {
     notifyTasksChanged()
     refreshHud()
     return project
+  })
+  handle(IPC.projectsReorder, (input) => {
+    deps.tasks.reorderProjects(input.ids)
+    notifyTasksChanged()
   })
   handle(IPC.projectsDelete, (input) => {
     deps.tasks.removeProject(input.id)

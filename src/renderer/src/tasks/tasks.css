@@ -1,7 +1,7 @@
 /*
  * 任务清单窗口（0.4.0；docs/34 §2–5、docs/36）
  *
- * 布局：紧凑顶部（一级导航/范围/分类/状态）→ 可选录入 → 可滚动列表。
+ * 布局：紧凑顶部（一级导航/范围/分类）→ 待办/打卡/日志内容 → 可选录入。
  * 页面本身不滚动；列表/详情区滚动。默认 900×680、最小 720×480、最大化时列表吃满空间；
  * 150% DPI 下不设横向固定宽度，必要处 flex-wrap / min-width:0，避免横向溢出。
  */
@@ -115,7 +115,84 @@ textarea {
   white-space: nowrap;
 }
 
-/* 摘要右侧：搁置清单入口 + 项目模式下新建项目 */
+.tasks__notice-slot {
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 26px;
+  overflow: hidden;
+}
+
+.tasks__feedback {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
+  min-width: 0;
+  gap: 6px;
+  height: 30px;
+}
+
+.tasks__undo-trigger {
+  width: 60px;
+  flex: 0 0 60px;
+  padding-inline: 2px;
+  white-space: nowrap;
+}
+
+.tasks__notice--error {
+  border-color: #f2c4c9;
+  background: #fff5f6;
+  color: #a02231;
+  cursor: pointer;
+}
+
+.tasks__error-slot {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tasks__feedback-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  width: min(360px, 65vw);
+  z-index: 20;
+  max-height: 220px;
+  overflow: auto;
+  padding: 10px;
+  background: white;
+  border: 1px solid #d0daef;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px #24407126;
+  overflow-wrap: anywhere;
+}
+
+.tasks__feedback-popover p {
+  margin: 0 0 8px;
+}
+
+.tasks__notice {
+  display: block;
+  max-width: 100%;
+  padding: 3px 9px;
+  border: 1px solid #b8dfc7;
+  border-radius: 6px;
+  color: #226b40;
+  background: #eaf8ee;
+  font-size: 12px;
+  line-height: 18px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.composer__panel > .tasks__feedback {
+  flex: 0 0 30px;
+}
+
+/* 摘要右侧：项目模式下新建项目 */
 .tasks__summary-actions {
   display: flex;
   align-items: center;
@@ -123,14 +200,73 @@ textarea {
   flex-wrap: wrap;
 }
 
+/* ---------- 全局搁置数字角标（0.4.3） ---------- */
+
 .tasks__archive-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border-color: #ddd0f5;
   background: #f7f2ff;
   color: #6b3fc4;
+  font-weight: 600;
 }
 
 .tasks__archive-entry:hover {
   background: #f1eafe;
+}
+
+.tasks__archive-entry-label {
+  white-space: nowrap;
+}
+
+.tasks__archive-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #6b3fc4;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 零态弱化：入口仍可点，但不抢注意力；aria-label 仍给出完整数量 */
+.tasks__archive-entry--zero {
+  opacity: 0.55;
+}
+
+.tasks__archive-entry--zero:hover {
+  opacity: 0.8;
+}
+
+.tasks__archive-badge--zero {
+  background: #eef1fb;
+  color: var(--faint);
+}
+
+/* 数量增加时单次 400ms 提示（不循环）；减少动态效果时改为静态变色 */
+.tasks__archive-entry--pulse {
+  animation: archive-badge-pulse 400ms ease-out;
+}
+
+@keyframes archive-badge-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(107, 63, 196, 0.35);
+    transform: scale(1);
+  }
+  40% {
+    box-shadow: 0 0 0 5px rgba(107, 63, 196, 0.18);
+    transform: scale(1.06);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(107, 63, 196, 0);
+    transform: scale(1);
+  }
 }
 
 .section-title {
@@ -300,6 +436,17 @@ textarea:focus-visible,
   min-width: 0;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .quick-add__title {
   flex: 1;
   height: 34px;
@@ -326,13 +473,6 @@ textarea:focus-visible,
   flex: 0 0 auto;
 }
 
-.quick-add__attribution-hint {
-  flex: 0 0 auto;
-  color: var(--muted);
-  font-size: 11px;
-  white-space: nowrap;
-}
-
 .quick-add__details {
   display: flex;
   flex-direction: column;
@@ -351,6 +491,23 @@ textarea:focus-visible,
 
 .quick-add__field--due {
   gap: 6px;
+}
+
+.quick-add__field--note {
+  align-items: flex-start;
+}
+
+.quick-add__field--note textarea {
+  flex: 1;
+  min-width: 240px;
+  min-height: 72px;
+  padding: 8px 10px;
+  resize: vertical;
+  border: 1px solid #c9d4ef;
+  border-radius: 8px;
+  background: #fbfcff;
+  color: var(--text);
+  font: inherit;
 }
 
 .quick-add__field-label {
@@ -683,9 +840,41 @@ textarea:focus-visible,
   color: #25386f;
 }
 
+.task-item__today {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 76px;
+  border: 1px solid #a5b4db;
+  background: #f4f6fc;
+  color: #344d86;
+  font-weight: 600;
+}
+
+.task-item__today--selected {
+  border-color: #20764a;
+  background: #20764a;
+  color: #fff;
+}
+
+.task-item__today--selected:hover:not(:disabled) {
+  background: #175e3a;
+  color: #fff;
+}
+
 .task-item__action--danger:hover:not(:disabled) {
   background: #fde8ea;
   color: var(--danger-dark);
+}
+
+.task-item__action--log {
+  color: #6d4a16;
+}
+
+.task-item__action--log:hover:not(:disabled) {
+  background: #fff2cc;
+  color: #6b4300;
 }
 
 /* ---------- 空态 ---------- */
@@ -757,6 +946,27 @@ textarea:focus-visible,
   border: 1px solid var(--line-soft);
   border-radius: 10px;
   background: var(--panel);
+}
+
+.project-card__drag {
+  flex: 0 0 auto;
+  padding: 2px 5px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: grab;
+  font-size: 19px;
+  line-height: 1;
+}
+
+.project-card__drag:active {
+  cursor: grabbing;
+}
+
+.project-card--drop-target {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
 }
 
 .project-card__head {
@@ -1121,6 +1331,294 @@ textarea:focus-visible,
   min-width: 0;
 }
 
+/* ---------- 0.5.0 B5 只读日历日志 ---------- */
+
+.journal {
+  display: grid;
+  grid-template-columns: minmax(300px, 0.9fr) minmax(380px, 1.25fr);
+  flex: 1;
+  gap: 12px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.journal__calendar-panel,
+.journal__detail {
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+}
+
+.journal__calendar-panel {
+  padding: 12px;
+  overflow-y: auto;
+}
+
+.journal__detail {
+  padding: 14px;
+  overflow-y: auto;
+}
+
+.journal__month-nav {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 10px;
+}
+
+.journal__month-nav h2,
+.journal__detail-head h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.journal__month-nav h2 {
+  text-align: center;
+}
+
+.journal__today {
+  grid-column: 1 / -1;
+  justify-self: center;
+}
+
+.journal-calendar__weekdays,
+.journal-calendar__grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.journal-calendar__weekdays {
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+}
+
+.journal-day {
+  display: flex;
+  min-width: 0;
+  min-height: 58px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 5px;
+  overflow: hidden;
+  border: 1px solid #e1e7f5;
+  border-radius: 8px;
+  background: #fafbff;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.journal-day:hover {
+  border-color: #afbeeb;
+  background: #f3f6ff;
+}
+
+.journal-day:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.journal-day--selected {
+  border-color: var(--accent);
+  background: #edf1ff;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.journal-day--today .journal-day__number {
+  display: grid;
+  place-items: center;
+  min-width: 21px;
+  height: 21px;
+  padding: 0 4px;
+  border-radius: 11px;
+  background: var(--accent);
+  color: #fff;
+}
+
+.journal-day--blank {
+  visibility: hidden;
+  cursor: default;
+}
+
+.journal-day__number {
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 21px;
+}
+
+.journal-day__counts,
+.journal-day__empty {
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.journal-day__empty {
+  color: var(--faint);
+}
+
+.journal__detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.journal__detail-head p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.journal__summary {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.journal__summary span,
+.journal-pill {
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: #eef2ff;
+  color: #4963bf;
+  font-size: 10px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.journal-pill--done {
+  background: #e9f8f0;
+  color: #247a50;
+}
+
+.journal__sections {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 10px;
+}
+
+.journal__empty {
+  min-height: 92px;
+}
+
+.journal-section {
+  min-width: 0;
+}
+
+.journal-section h3 {
+  margin: 0 0 6px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.journal-section ul,
+.journal-events {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.journal-section__hint,
+.journal-section__empty,
+.journal-section__error {
+  margin: -2px 0 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.journal-section__error {
+  margin-top: 6px;
+  color: var(--danger);
+}
+
+.journal-task {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: #f7f9fe;
+}
+
+.journal-task__main {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.journal-task__main strong {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journal-task__meta,
+.journal-event__meta {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journal-event {
+  display: grid;
+  grid-template-columns: 38px 88px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-left: 2px solid #c5d0f5;
+  background: #fafbff;
+  font-size: 11px;
+}
+
+.journal-event time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.journal-event__kind {
+  color: #4963bf;
+  font-weight: 650;
+}
+
+.journal-event__title {
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journal__more {
+  display: block;
+  margin: 8px auto 0;
+}
+
 /* ---------- 右下角 FAB + 底部新建面板（0.4.2） ---------- */
 
 .fab {
@@ -1242,6 +1740,26 @@ textarea:focus-visible,
   .quick-add__details {
     gap: 5px;
   }
+
+  .journal {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .journal__calendar-panel,
+  .journal__detail {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+
+  .journal-event {
+    grid-template-columns: 38px 80px minmax(0, 1fr);
+  }
+
+  .journal-event__meta {
+    display: none;
+  }
 }
 
 @media (max-height: 560px) {
@@ -1271,5 +1789,12 @@ textarea:focus-visible,
   * {
     animation: none !important;
     transition: none !important;
+  }
+
+  /* 角标提示不播动画，只用静态变色表达“数量增加” */
+  .tasks__archive-entry--pulse {
+    border-color: #b9a3e6;
+    background: #ede4ff;
+    box-shadow: 0 0 0 2px rgba(107, 63, 196, 0.28);
   }
 }

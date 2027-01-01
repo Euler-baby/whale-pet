@@ -1,0 +1,80 @@
+.focus-indicator {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 4px;
+  vertical-align: middle;
+  background: var(--primary);
+  border-radius: 50%;
+}
+.focus-page {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: clamp(12px, 4vh, 40px) 18px;
+}
+.focus-main {
+  margin: auto;
+  text-align: center;
+  padding: 12px 0 24px;
+}
+.focus-main h2 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+}
+.focus-clock {
+  font:
+    600 clamp(70px, min(15vh, 13vw), 126px)/1.2 'Segoe UI',
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: var(--primary-dark);
+  letter-spacing: -0.04em;
+}
+.focus-main p {
+  color: var(--muted);
+  margin: 10px 0 22px;
+}
+.focus-main [role='alert'] {
+  color: var(--danger-dark);
+  max-width: 480px;
+  margin: 0 auto 10px;
+}
+.focus-actions,
+.focus-config {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+.focus-actions button {
+  padding: 9px 24px;
+  font-size: 15px;
+  border-radius: 10px;
+}
+.focus-config {
+  width: min(100%, 560px);
+  padding: 16px 0 4px;
+  border-top: 1px solid var(--line-soft);
+  color: var(--muted);
+}
+.focus-config input {
+  width: 66px;
+  padding: 6px 4px 6px 10px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-variant-numeric: tabular-nums;
+}
+.focus-page :focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}

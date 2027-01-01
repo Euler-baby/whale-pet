@@ -1,7 +1,7 @@
 /**
- * 任务清单主界面（0.4.2；docs/40）
+ * 任务清单主界面（0.5.0 B5；docs/44）
  *
- * - 一级导航：待办 / 打卡。待办不再有「活动/已完成/搁置」状态 tabs。
+ * - 一级导航：待办 / 打卡 / 日志 / 专注。日志页独立读取只读日/月投影。
  * - 单一列表：当前 scope/分类下所有**未搁置**任务（含已完成；已完成划掉、可取消完成），
  *   排序沿用 shared sortTasks。
  * - 摘要右侧「搁置 N」打开独立「搁置任务清单」（scope:'all' + view:'archived' + category:null，
@@ -25,16 +25,22 @@ import type {
   Task,
   TaskCategory,
   TaskCategorySelection,
-  TaskCreateInput,
+  TaskCreateV4Input,
   TaskPatch,
   TaskScope,
   TaskStats,
   TaskViewCounts,
 } from '@shared/types'
 
+import { assertCompatibleBootstrap } from '../ipc-compat'
+import { newerFocus } from '@shared/focus'
+import FocusPage from '../focus/FocusPage'
+import type { FocusClient } from '../focus/FocusPage'
+import TaskFeedback from './TaskFeedback'
 import HabitFormDialog from './habits/HabitFormDialog'
 import HabitHistoryDialog from './habits/HabitHistoryDialog'
 import HabitsPage from './habits/HabitsPage'
+import JournalPage from './JournalPage'
 import ProjectDetail from './ProjectDetail'
 import ProjectForm from './ProjectForm'
 import ProjectList from './ProjectList'
@@ -45,7 +51,7 @@ import TaskEditor from './TaskEditor'
 import TaskRows from './TaskRows'
 import { DEFAULT_REMINDER_LEAD_MIN, describeError } from './format'
 
-type Tab = 'todo' | 'habits'
+type Tab = 'todo' | 'habits' | 'journal' | 'focus'
 type ScopeSelection = Extract<TaskScope, 'today' | 'all'>
 
 interface UndoItem {
@@ -92,8 +98,29 @@ let bootstrapOnce: Promise<Bootstrap> | null = null
 function loadBootstrap(): Promise<Bootstrap> {
   const pet = window.pet
   if (!pet) return Promise.reject(new Error(PRELOAD_ERROR))
-  bootstrapOnce ??= pet.bootstrap()
+  bootstrapOnce ??= pet.bootstrap().then(assertCompatibleBootstrap)
   return bootstrapOnce
+}
+
+function createFocusClient(): FocusClient {
+  const pet = window.pet
+  if (!pet) throw Error(PRELOAD_ERROR)
+  return {
+    getFocus: async () => {
+      await loadBootstrap()
+      return pet.getFocus()
+    },
+    startFocus: pet.startFocus,
+    pauseFocus: pet.pauseFocus,
+    resumeFocus: pet.resumeFocus,
+    stopFocus: pet.stopFocus,
+    startBreak: pet.startBreak,
+    updateFocusDurations: pet.updateFocusDurations,
+    subscribe: (listener) =>
+      pet.onEvent((event) => {
+        if (event.type === 'focus') listener(event.focus)
+      }),
+  }
 }
 
 /** 旧 settings 缺字段时回退默认（0.4：customReminderLeadMin 缺省 null） */
@@ -138,11 +165,24 @@ function visibleTasksOf(tasks: readonly Task[], now: number): Task[] {
   )
 }
 
+/** 全局搁置角标计数；main 返回的任务集合已排除只读日志终态。 */
+function countArchivedBadge(tasks: readonly Task[]): number {
+  let count = 0
+  for (const task of tasks) {
+    if (task.status !== 'todo' || task.archivedAt === null) continue
+    count += 1
+  }
+  return count
+}
+
 export default function TaskApp() {
   // 筛选（会话内保留；重开窗口回默认）
+  const syncedFocus = useRef<import('@shared/focus').FocusSnapshot | null>(null)
+  const [focusRunning, setFocusRunning] = useState(false)
+  const [client, setClient] = useState<FocusClient | null>(null)
   const [tab, setTab] = useState<Tab>('todo')
   const [scope, setScope] = useState<ScopeSelection>('today')
-  const [category, setCategory] = useState<TaskCategorySelection>('life')
+  const [category, setCategory] = useState<TaskCategorySelection>('study')
   const [projectId, setProjectId] = useState<string | null>(null)
 
   // 数据
@@ -159,6 +199,8 @@ export default function TaskApp() {
   // 视图状态
   const [archivedOpen, setArchivedOpen] = useState(false)
   const [composerOpen, setComposerOpen] = useState(false)
+  /** 全局搁置数字角标：数量增加时 400ms 单次提示（不持续闪） */
+  const [archivePulse, setArchivePulse] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -175,6 +217,9 @@ export default function TaskApp() {
   const requestRef = useRef(0)
   const fabRef = useRef<HTMLButtonElement>(null)
   const previouslyComposerOpen = useRef(false)
+  /** 角标基线：null = 启动/首次加载不播提示（重启也不播） */
+  const archivedCountRef = useRef<number | null>(null)
+  const archivePulseTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const filtersRef = useRef<Filters>({ tab, scope, category, projectId })
   filtersRef.current = { tab, scope, category, projectId }
 
@@ -183,7 +228,14 @@ export default function TaskApp() {
     let cancelled = false
     loadBootstrap()
       .then((bootstrap) => {
-        if (!cancelled) setSettings(normalizeSettings(bootstrap.settings))
+        if (!cancelled) {
+          setSettings(normalizeSettings(bootstrap.settings))
+          setClient(createFocusClient())
+          if (newerFocus(syncedFocus.current, bootstrap.focus)) {
+            syncedFocus.current = bootstrap.focus
+            setFocusRunning(bootstrap.focus.ticking)
+          }
+        }
       })
       .catch((error: unknown) => {
         if (!cancelled) setActionError(`设置加载失败：${describeError(error)}`)
@@ -193,143 +245,197 @@ export default function TaskApp() {
     }
   }, [])
 
+  /** 触发一次 400ms 角标提示；窗口内的连续增加不延长提示。 */
+  const triggerArchivePulse = useCallback(() => {
+    if (archivePulseTimer.current !== null) return
+    setArchivePulse(true)
+    archivePulseTimer.current = window.setTimeout(() => {
+      archivePulseTimer.current = null
+      setArchivePulse(false)
+    }, 400)
+  }, [])
+
+  /**
+   * 同步全局搁置任务快照并驱动角标提示：
+   * - 首次加载/重启（基线 null）只记录数量，不播提示；
+   * - 同一刷新数量不变不播（页内刷新、切页不反复播放）；
+   * - 仅在数量增加时播一次 400ms（减少动态效果由 CSS 改为静态变色）。
+   */
+  const applyArchivedTasks = useCallback(
+    (next: readonly Task[]) => {
+      setArchivedTasks([...next])
+      const nextCount = countArchivedBadge(next)
+      const previous = archivedCountRef.current
+      archivedCountRef.current = nextCount
+      if (previous !== null && nextCount > previous) triggerArchivePulse()
+      else if (previous !== null && nextCount < previous) {
+        if (archivePulseTimer.current !== null) clearTimeout(archivePulseTimer.current)
+        archivePulseTimer.current = null
+        setArchivePulse(false)
+      }
+    },
+    [triggerArchivePulse],
+  )
+
   /**
    * 待办数据：普通列表或项目列表/详情；返回当前主列表（用于判断新任务/恢复是否可见）。
    * 主列表只含未搁置任务（含已完成）；同时用「all + view:'archived' + category:null」取
-   * 全部搁置任务（摘要按钮计数与独立搁置清单）。
+   * 全部搁置任务（全局角标计数与独立搁置清单）。
    */
-  const refreshTodo = useCallback(async (silent = false): Promise<Task[] | null> => {
-    const pet = window.pet
-    if (!pet) {
-      setLoadError(PRELOAD_ERROR)
-      setLoading(false)
-      return null
-    }
-    const requestId = requestRef.current + 1
-    requestRef.current = requestId
-    const current = filtersRef.current
-    if (!silent) setLoading(true)
-    setLoadError(null)
-    const archivedQuery = () => pet.listTasks({ scope: 'all', view: 'archived', category: null })
-    try {
-      if (current.category === 'project') {
-        // 项目列表/详情：projects 全量 + 全状态任务（删除资格）+ 全部搁置任务
-        const [nextProjects, allSnapshot, archivedSnapshot] = await Promise.all([
-          pet.listProjects(),
-          pet.listTasks({ scope: 'all' }),
-          archivedQuery(),
-        ])
-        if (requestRef.current !== requestId) return null
-        const totals: Record<string, number> = {}
-        for (const task of allSnapshot.tasks) {
-          if (task.projectId === null) continue
-          totals[task.projectId] = (totals[task.projectId] ?? 0) + 1
-        }
-        const stamp = Date.now()
-        const query = (targetProjectId: string) =>
-          pet.listTasks({
-            scope: 'project',
-            projectId: targetProjectId,
-            viewScope: current.scope,
-          })
-        if (current.projectId !== null) {
-          const snapshot = await query(current.projectId)
-          if (requestRef.current !== requestId) return null
-          const project = nextProjects.find((entry) => entry.id === current.projectId) ?? null
-          const visible = visibleTasksOf(snapshot.tasks, stamp)
-          setProjects(nextProjects)
-          setProjectTotals(totals)
-          setStats(allSnapshot.stats)
-          setProjectCards([])
-          setArchivedTasks(archivedSnapshot.tasks)
-          setProjectId(project === null ? null : current.projectId)
-          setDetail(
-            project === null
-              ? null
-              : { project, tasks: visible, counts: viewCountsOf(snapshot.tasks, stamp) },
-          )
-          setNow(stamp)
-          setLoading(false)
-          return visible
-        }
-        const cards = await Promise.all(
-          nextProjects.map(async (project) => {
-            const snapshot = await query(project.id)
-            return {
-              project,
-              preview: visibleTasksOf(snapshot.tasks, stamp),
-              counts: viewCountsOf(snapshot.tasks, stamp),
-            }
-          }),
-        )
-        if (requestRef.current !== requestId) return null
-        setProjects(nextProjects)
-        setProjectTotals(totals)
-        setProjectCards(cards)
-        setArchivedTasks(archivedSnapshot.tasks)
-        setDetail(null)
-        setStats(allSnapshot.stats)
-        setNow(stamp)
+  const refreshTodo = useCallback(
+    async (silent = false): Promise<Task[] | null> => {
+      const pet = window.pet
+      if (!pet) {
+        setLoadError(PRELOAD_ERROR)
         setLoading(false)
         return null
       }
+      const requestId = requestRef.current + 1
+      requestRef.current = requestId
+      const current = filtersRef.current
+      if (!silent) setLoading(true)
+      setLoadError(null)
+      const archivedQuery = () => pet.listTasks({ scope: 'all', view: 'archived', category: null })
+      try {
+        if (current.category === 'project') {
+          // 项目列表/详情：projects 全量 + 全状态任务（删除资格）+ 全部搁置任务
+          const [nextProjects, allSnapshot, archivedSnapshot] = await Promise.all([
+            pet.listProjects(),
+            pet.listTasks({ scope: 'all' }),
+            archivedQuery(),
+          ])
+          if (requestRef.current !== requestId) return null
+          const totals: Record<string, number> = {}
+          for (const task of allSnapshot.tasks) {
+            if (task.projectId === null) continue
+            totals[task.projectId] = (totals[task.projectId] ?? 0) + 1
+          }
+          const stamp = Date.now()
+          const query = (targetProjectId: string) =>
+            pet.listTasks({
+              scope: 'project',
+              projectId: targetProjectId,
+              viewScope: current.scope,
+            })
+          if (current.projectId !== null) {
+            const snapshot = await query(current.projectId)
+            if (requestRef.current !== requestId) return null
+            const project = nextProjects.find((entry) => entry.id === current.projectId) ?? null
+            const visible = visibleTasksOf(snapshot.tasks, stamp)
+            setProjects(nextProjects)
+            setProjectTotals(totals)
+            setStats(allSnapshot.stats)
+            setProjectCards([])
+            applyArchivedTasks(archivedSnapshot.tasks)
+            setProjectId(project === null ? null : current.projectId)
+            setDetail(
+              project === null
+                ? null
+                : { project, tasks: visible, counts: viewCountsOf(snapshot.tasks, stamp) },
+            )
+            setNow(stamp)
+            setLoading(false)
+            return visible
+          }
+          const cards = await Promise.all(
+            nextProjects.map(async (project) => {
+              const snapshot = await query(project.id)
+              return {
+                project,
+                preview: visibleTasksOf(snapshot.tasks, stamp),
+                counts: viewCountsOf(snapshot.tasks, stamp),
+              }
+            }),
+          )
+          if (requestRef.current !== requestId) return null
+          setProjects(nextProjects)
+          setProjectTotals(totals)
+          setProjectCards(cards)
+          applyArchivedTasks(archivedSnapshot.tasks)
+          setDetail(null)
+          setStats(allSnapshot.stats)
+          setNow(stamp)
+          setLoading(false)
+          return null
+        }
 
-      const [nextProjects, snapshot, archivedSnapshot] = await Promise.all([
-        pet.listProjects(),
-        pet.listTasks({ scope: current.scope, category: current.category }),
-        archivedQuery(),
-      ])
-      if (requestRef.current !== requestId) return null
-      const stamp = Date.now()
-      const visible = visibleTasksOf(snapshot.tasks, stamp)
-      setProjects(nextProjects)
-      setTasks(visible)
-      setArchivedTasks(archivedSnapshot.tasks)
-      setStats(snapshot.stats)
-      setProjectCards([])
-      setDetail(null)
-      setNow(stamp)
-      setLoading(false)
-      return visible
-    } catch (error: unknown) {
-      if (requestRef.current !== requestId) return null
-      if (silent) setActionError(`刷新失败：${describeError(error)}`)
-      else setLoadError(`加载任务失败：${describeError(error)}`)
-      setLoading(false)
-      return null
-    }
-  }, [])
+        const [nextProjects, snapshot, archivedSnapshot] = await Promise.all([
+          pet.listProjects(),
+          pet.listTasks({ scope: current.scope, category: current.category }),
+          archivedQuery(),
+        ])
+        if (requestRef.current !== requestId) return null
+        const stamp = Date.now()
+        const visible = visibleTasksOf(snapshot.tasks, stamp)
+        setProjects(nextProjects)
+        setTasks(visible)
+        applyArchivedTasks(archivedSnapshot.tasks)
+        setStats(snapshot.stats)
+        setProjectCards([])
+        setDetail(null)
+        setNow(stamp)
+        setLoading(false)
+        return visible
+      } catch (error: unknown) {
+        if (requestRef.current !== requestId) return null
+        if (silent) setActionError(`刷新失败：${describeError(error)}`)
+        else setLoadError(`加载任务失败：${describeError(error)}`)
+        setLoading(false)
+        return null
+      }
+    },
+    [applyArchivedTasks],
+  )
 
   /** 打卡数据（habits:list 可能推进周期并持久化；失败不返回半推进快照） */
-  const refreshHabits = useCallback(async (silent = false): Promise<HabitSnapshot[] | null> => {
-    const pet = window.pet
-    if (!pet) {
-      setLoadError(PRELOAD_ERROR)
-      setLoading(false)
-      return null
-    }
-    const requestId = requestRef.current + 1
-    requestRef.current = requestId
-    if (!silent) setLoading(true)
-    setLoadError(null)
-    try {
-      const list = await pet.listHabits()
-      if (requestRef.current !== requestId) return null
-      setHabits(list)
-      setNow(Date.now())
-      setLoading(false)
-      return list
-    } catch (error: unknown) {
-      if (requestRef.current !== requestId) return null
-      if (silent) setActionError(`刷新打卡失败：${describeError(error)}`)
-      else setLoadError(`加载打卡项目失败：${describeError(error)}`)
-      setLoading(false)
-      return null
-    }
-  }, [])
+  const refreshHabits = useCallback(
+    async (silent = false): Promise<HabitSnapshot[] | null> => {
+      const pet = window.pet
+      if (!pet) {
+        setLoadError(PRELOAD_ERROR)
+        setLoading(false)
+        return null
+      }
+      const requestId = requestRef.current + 1
+      requestRef.current = requestId
+      if (!silent) setLoading(true)
+      setLoadError(null)
+      try {
+        const list = await pet.listHabits()
+        if (requestRef.current !== requestId) return null
+        setHabits(list)
+        setNow(Date.now())
+        setLoading(false)
+        // 打卡页也显示全局搁置角标：单独刷新，失败只记录日志，不阻塞打卡页本身
+        try {
+          const archivedSnapshot = await pet.listTasks({
+            scope: 'all',
+            view: 'archived',
+            category: null,
+          })
+          if (requestRef.current === requestId) applyArchivedTasks(archivedSnapshot.tasks)
+        } catch (badgeError: unknown) {
+          console.warn('[archive-badge] 刷新搁置角标失败:', badgeError)
+        }
+        return list
+      } catch (error: unknown) {
+        if (requestRef.current !== requestId) return null
+        if (silent) setActionError(`刷新打卡失败：${describeError(error)}`)
+        else setLoadError(`加载打卡项目失败：${describeError(error)}`)
+        setLoading(false)
+        return null
+      }
+    },
+    [applyArchivedTasks],
+  )
 
   const loadCurrent = useCallback(
     async (silent = false): Promise<void> => {
+      if (filtersRef.current.tab === 'journal' || filtersRef.current.tab === 'focus') {
+        setLoading(false)
+        setLoadError(null)
+        return
+      }
       if (filtersRef.current.tab === 'habits') await refreshHabits(silent)
       else await refreshTodo(silent)
     },
@@ -360,13 +466,18 @@ export default function TaskApp() {
     }
   }, [loadCurrent])
 
-  // main 事件：任务/项目变化刷新待办；habits-changed 只刷新打卡页；settings 同步表单默认值
+  // 任务/项目变化也刷新打卡页的全局角标；settings 同步表单默认值。
   useEffect(() => {
     const pet = window.pet
     if (!pet) return
     return pet.onEvent((event) => {
-      if (event.type === 'tasks-changed') {
-        if (filtersRef.current.tab === 'todo') void loadCurrent(true)
+      if (event.type === 'focus') {
+        if (newerFocus(syncedFocus.current, event.focus)) {
+          syncedFocus.current = event.focus
+          setFocusRunning(event.focus.ticking)
+        }
+      } else if (event.type === 'tasks-changed') {
+        void loadCurrent(true)
       } else if (event.type === 'habits-changed') {
         if (filtersRef.current.tab === 'habits') void loadCurrent(true)
       } else if (event.type === 'settings') {
@@ -407,10 +518,20 @@ export default function TaskApp() {
     return () => window.clearTimeout(timer)
   }, [notice])
 
+  // 角标提示计时器清理
+  useEffect(
+    () => () => {
+      if (archivePulseTimer.current !== null) clearTimeout(archivePulseTimer.current)
+    },
+    [],
+  )
+
   const runExclusive = async (action: () => Promise<void>): Promise<void> => {
     if (actionBusy.current) return
     actionBusy.current = true
     setBusy(true)
+    setActionError(null)
+    setNotice(null)
     try {
       await action()
     } finally {
@@ -464,8 +585,11 @@ export default function TaskApp() {
     setComposerOpen(false)
     setActionError(null)
     setNotice(null)
+    const wasTodo = tab === 'todo'
+    if (!wasTodo) setTab('todo')
     setArchivedOpen(true)
-    void refreshTodo(true)
+    // 从打卡页进入时 tab 切换会触发一次刷新；已在待办页则主动刷新一次保证计数最新
+    if (wasTodo) void refreshTodo(true)
   }
 
   const closeArchived = (): void => {
@@ -474,7 +598,7 @@ export default function TaskApp() {
   }
 
   // ---------- 任务操作 ----------
-  const handleCreateTask = async (input: TaskCreateInput): Promise<boolean> => {
+  const handleCreateTask = async (input: TaskCreateV4Input): Promise<boolean> => {
     const pet = window.pet
     if (!pet) {
       setActionError(PRELOAD_ERROR)
@@ -528,6 +652,20 @@ export default function TaskApp() {
     })
   }
 
+  const handleSetTodayTask = async (task: Task, selected: boolean): Promise<void> => {
+    const pet = window.pet
+    if (!pet) return
+    await runExclusive(async () => {
+      try {
+        await pet.setTaskToday({ id: task.id, selected })
+        await refreshTodo(true)
+        setNotice(selected ? '已加入今日' : '已移出今日；任务仍保留在全部')
+      } catch (error: unknown) {
+        setActionError(`${selected ? '加入' : '移出'}今日失败：${describeError(error)}`)
+      }
+    })
+  }
+
   const handleArchiveTask = async (task: Task): Promise<void> => {
     const pet = window.pet
     if (!pet) return
@@ -538,6 +676,29 @@ export default function TaskApp() {
         setNotice('已搁置；可在「搁置任务清单」查看')
       } catch (error: unknown) {
         setActionError(`搁置失败：${describeError(error)}`)
+      }
+    })
+  }
+
+  const handleLogTask = async (task: Task): Promise<void> => {
+    const pet = window.pet
+    if (!pet || actionBusy.current) return
+    const overdueIncomplete = task.status === 'todo'
+    const subject = overdueIncomplete ? `逾期未完成任务「${task.title}」` : `任务「${task.title}」`
+    if (
+      !window.confirm(
+        `将${subject}移入只读日志？\n移入只读日志，不再显示或提醒，当前版本不支持恢复。`,
+      )
+    ) {
+      return
+    }
+    await runExclusive(async () => {
+      try {
+        await pet.logTask(task.id)
+        await refreshTodo(true)
+        setNotice(overdueIncomplete ? '逾期未完成任务已移入只读日志' : '已移入只读日志')
+      } catch (error: unknown) {
+        setActionError(`归档失败：${describeError(error)}`)
       }
     })
   }
@@ -643,6 +804,22 @@ export default function TaskApp() {
       actionBusy.current = false
       setBusy(false)
     }
+  }
+
+  const handleReorderProjects = async (ids: string[]): Promise<void> => {
+    const pet = window.pet
+    if (!pet) return
+    await runExclusive(async () => {
+      try {
+        await pet.reorderProjects(ids)
+        setActionError(null)
+        setNotice('已调整项目顺序')
+        await refreshTodo(true)
+      } catch (error: unknown) {
+        setActionError(`调整项目顺序失败：${describeError(error)}`)
+        await refreshTodo(true)
+      }
+    })
   }
 
   const handleDeleteProject = async (project: Project): Promise<void> => {
@@ -776,12 +953,15 @@ export default function TaskApp() {
         : projectCards.reduce((sum, card) => sum + card.preview.length, 0)
       : tasks.length
   const archivedCount = archivedTasks.length
+  /** 全局角标数量（未完成且搁置；日志终态已由 main 排除） */
+  const archiveBadgeCount = countArchivedBadge(archivedTasks)
+  const archiveBadgeText = archiveBadgeCount > 99 ? '99+' : String(archiveBadgeCount)
   const composerAttribution: QuickAddAttribution | null =
     category === 'project'
       ? detail !== null
         ? { kind: 'project', projectId: detail.project.id, projectName: detail.project.name }
         : null
-      : { kind: 'category', category: category ?? 'life' }
+      : { kind: 'category', category: category ?? 'study' }
   const showFab = tab === 'todo' && !archivedOpen && composerAttribution !== null
   const composerHint =
     composerAttribution?.kind === 'project'
@@ -793,8 +973,43 @@ export default function TaskApp() {
     onEdit: setEditing,
     onDelete: (task: Task) => void handleDeleteTask(task),
     onArchive: (task: Task) => void handleArchiveTask(task),
+    onLog: (task: Task) => void handleLogTask(task),
     onRestore: (task: Task) => void handleRestoreTask(task),
+    onSetToday: (task: Task, selected: boolean) => void handleSetTodayTask(task, selected),
   }
+
+  /**
+   * 全局搁置入口（待办摘要/项目页/打卡页共用）：
+   * 数字角标 N / 99+，零态弱化；aria-label 始终给出完整数量。
+   */
+  const archiveEntry = (
+    <button
+      type="button"
+      className={[
+        'btn',
+        'tasks__archive-entry',
+        archiveBadgeCount === 0 ? 'tasks__archive-entry--zero' : '',
+        archivePulse ? 'tasks__archive-entry--pulse' : '',
+      ]
+        .filter((name) => name !== '')
+        .join(' ')}
+      aria-label={`打开搁置任务清单，共 ${archiveBadgeCount} 项`}
+      title={`搁置任务：${archiveBadgeCount} 项（全部分类与项目）`}
+      data-archived-count={archiveBadgeCount}
+      data-archived-pulse={archivePulse ? 'true' : 'false'}
+      onClick={openArchived}
+    >
+      <span className="tasks__archive-entry-label">搁置</span>
+      <span
+        className={`tasks__archive-badge${
+          archiveBadgeCount === 0 ? ' tasks__archive-badge--zero' : ''
+        }`}
+        aria-hidden="true"
+      >
+        {archiveBadgeText}
+      </span>
+    </button>
+  )
 
   /** 项目弹窗提交（组件只负责表单；这里区分新建/编辑） */
   const submitProjectForm = async (name: string, note: string): Promise<void> => {
@@ -820,6 +1035,17 @@ export default function TaskApp() {
     await handleCreateHabit(values)
   }
 
+  const inlineNotice = (
+    <TaskFeedback
+      notice={composerOpen ? null : notice}
+      error={composerOpen ? null : actionError}
+      deleted={deleted}
+      busy={busy}
+      onUndo={(id) => void handleUndoDelete(id)}
+      onDismissError={() => setActionError(null)}
+    />
+  )
+
   return (
     <main className="tasks">
       <header className="tasks__header">
@@ -844,17 +1070,42 @@ export default function TaskApp() {
             >
               打卡
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'journal'}
+              className={tab === 'journal' ? 'seg__item seg__item--active' : 'seg__item'}
+              onClick={() => changeTab('journal')}
+            >
+              日志
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'focus'}
+              className={tab === 'focus' ? 'seg__item seg__item--active' : 'seg__item'}
+              onClick={() => changeTab('focus')}
+            >
+              专注
+              {focusRunning && tab !== 'focus' && (
+                <span className="focus-indicator" aria-hidden="true" />
+              )}
+            </button>
           </div>
+          {tab !== 'todo' || archivedOpen ? inlineNotice : null}
           <div className="tasks__topbar-right">
             {tab === 'habits' ? (
-              <button
-                type="button"
-                className="btn btn--primary"
-                onClick={() => setHabitModal({ mode: 'create' })}
-              >
-                新建打卡项目
-              </button>
-            ) : archivedOpen ? null : (
+              <>
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => setHabitModal({ mode: 'create' })}
+                >
+                  新建打卡项目
+                </button>
+                {archiveEntry}
+              </>
+            ) : tab === 'focus' || tab === 'journal' || archivedOpen ? null : (
               <div className="seg" role="tablist" aria-label="任务范围">
                 <button
                   type="button"
@@ -916,6 +1167,8 @@ export default function TaskApp() {
                 </span>
                 <span className="tasks__summary-item">当前范围内 {currentRangeCount} 项</span>
               </div>
+              {inlineNotice}
+              {/* 全局搁置入口：待办摘要（含项目页）显示；打卡页显示在顶部一级导航右侧 */}
               <div className="tasks__summary-actions">
                 {category === 'project' && projectId === null ? (
                   <button
@@ -926,50 +1179,18 @@ export default function TaskApp() {
                     新建项目
                   </button>
                 ) : null}
-                <button
-                  type="button"
-                  className="btn tasks__archive-entry"
-                  aria-label={`打开搁置任务清单，共 ${archivedCount} 项`}
-                  onClick={openArchived}
-                >
-                  搁置 {archivedCount}
-                </button>
+                {archiveEntry}
               </div>
             </div>
           </>
         ) : null}
       </header>
 
-      {!composerOpen && actionError !== null ? (
-        <p className="banner banner--error" role="alert">
-          {actionError}
-        </p>
-      ) : !composerOpen && notice !== null ? (
-        <p className="banner banner--ok" role="status">
-          {notice}
-        </p>
-      ) : null}
-
-      {deleted.length > 0 ? (
-        <div className="tasks__undo" aria-label="最近删除">
-          {deleted.map((item) => (
-            <div key={item.id} className="tasks__undo-row">
-              <span>已删除「{item.title}」 · 30 秒内可撤销</span>
-              <button
-                type="button"
-                className="btn"
-                aria-label={`撤销删除「${item.title}」`}
-                disabled={busy}
-                onClick={() => void handleUndoDelete(item.id)}
-              >
-                撤销
-              </button>
-            </div>
-          ))}
-        </div>
-      ) : null}
-
-      {tab === 'habits' ? (
+      {tab === 'focus' ? (
+        client && <FocusPage client={client} />
+      ) : tab === 'journal' ? (
+        <JournalPage />
+      ) : tab === 'habits' ? (
         <>
           {loadError !== null && habits.length > 0 ? (
             <p className="banner banner--error" role="alert">
@@ -1064,7 +1285,9 @@ export default function TaskApp() {
             onEditTask={setEditing}
             onDeleteTask={(task) => void handleDeleteTask(task)}
             onArchiveTask={(task) => void handleArchiveTask(task)}
+            onLogTask={(task) => void handleLogTask(task)}
             onRestoreTask={(task) => void handleRestoreTask(task)}
+            onSetTodayTask={(task, selected) => void handleSetTodayTask(task, selected)}
           />
         ) : (
           <ProjectList
@@ -1079,11 +1302,14 @@ export default function TaskApp() {
             onEditProject={(project) => setProjectModal({ mode: 'edit', project })}
             onDeleteProject={(project) => void handleDeleteProject(project)}
             onOpenProject={(id) => setProjectId(id)}
+            onReorder={(ids) => void handleReorderProjects(ids)}
             onToggleTask={(task) => void handleToggleTask(task)}
             onEditTask={setEditing}
             onDeleteTask={(task) => void handleDeleteTask(task)}
             onArchiveTask={(task) => void handleArchiveTask(task)}
+            onLogTask={(task) => void handleLogTask(task)}
             onRestoreTask={(task) => void handleRestoreTask(task)}
+            onSetTodayTask={(task, selected) => void handleSetTodayTask(task, selected)}
           />
         )
       ) : (
@@ -1153,20 +1379,21 @@ export default function TaskApp() {
               </button>
             </div>
             {/* 面板打开时主区提示被遮挡：在面板内重复显示保存成功/失败反馈 */}
-            {actionError !== null ? (
-              <p className="banner banner--error" role="alert">
-                {actionError}
-              </p>
-            ) : notice !== null ? (
-              <p className="banner banner--ok" role="status">
-                {notice}
-              </p>
-            ) : null}
+            <TaskFeedback
+              notice={notice}
+              error={actionError}
+              deleted={[]}
+              busy={busy}
+              onUndo={() => undefined}
+              onDismissError={() => setActionError(null)}
+              showUndo={false}
+            />
             <QuickAdd
               attribution={composerAttribution}
               allowCategoryChange={composerAttribution.kind === 'category'}
               defaultReminderLeadMin={defaultReminderLeadMin}
               hint={composerHint}
+              addToToday={scope === 'today'}
               onCreate={handleCreateTask}
             />
           </div>

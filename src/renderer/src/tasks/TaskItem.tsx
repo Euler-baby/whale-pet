@@ -2,7 +2,7 @@
  * 单条任务行（0.4.2：单一列表 + 搁置清单）
  *
  * - 未搁置任务（含已完成）在同一列表：勾选完成/取消完成、编辑、删除；未完成任务可搁置
- * - 已完成任务保留在列表并划掉/弱化，取消完成即恢复到活动状态（排序由 shared sortTasks 决定）
+ * - 已完成任务保留在列表并划掉/弱化，取消完成即恢复；已完成/逾期可移入不可恢复的只读日志
  * - 搁置清单中的行只提供恢复、删除（先恢复再处理）
  * - 归属标签：项目任务“项目：名称”，普通任务三分类；截止用 shared formatDueAt/formatCountdown
  */
@@ -16,7 +16,8 @@ import {
   formatDueAt,
   isTaskOverdue,
 } from '@shared/tasks'
-import type { Task } from '@shared/types'
+import { dayKeyOf } from '@shared/rules'
+import type { Task, TaskV4 } from '@shared/types'
 
 import { formatMinuteTime, taskAttributionLabel } from './format'
 
@@ -30,7 +31,9 @@ interface TaskItemProps {
   onEdit: (task: Task) => void
   onDelete: (task: Task) => void
   onArchive: (task: Task) => void
+  onLog: (task: Task) => void
   onRestore: (task: Task) => void
+  onSetToday: (task: Task, selected: boolean) => void
 }
 
 export default function TaskItem({
@@ -42,11 +45,14 @@ export default function TaskItem({
   onEdit,
   onDelete,
   onArchive,
+  onLog,
   onRestore,
+  onSetToday,
 }: TaskItemProps) {
   const done = task.status === 'done'
   const archived = task.archivedAt !== null
   const overdue = isTaskOverdue(task, now)
+  const logEligible = !archived && (done || overdue)
   const urgent = task.importance === 'urgent' && !done && !archived
   const countdown = countdownLevel(task.dueAt, now)
   const isProjectTask = task.projectId !== null
@@ -55,6 +61,10 @@ export default function TaskItem({
   const dueText = task.dueAt === null ? null : formatDueAt(task.dueAt, now)
   // 已完成/搁置不再显示倒计时；过期只保留红色绝对时间（0.3.2 视觉口径）
   const showCountdown = !done && !archived && !overdue && task.dueAt !== null
+  const v4 = task as Task & Partial<Pick<TaskV4, 'todaySelectedAt' | 'todayMemberDayKey'>>
+  const selectedToday = done
+    ? v4.todayMemberDayKey === dayKeyOf(now)
+    : v4.todaySelectedAt !== null && v4.todaySelectedAt !== undefined
   const stamp = archived
     ? task.archivedAt !== null
       ? `搁置于 ${formatMinuteTime(task.archivedAt)}`
@@ -160,6 +170,17 @@ export default function TaskItem({
           <>
             <button
               type="button"
+              className={`task-item__action task-item__today ${selectedToday ? 'task-item__today--selected' : ''}`}
+              disabled={busy}
+              aria-pressed={selectedToday}
+              aria-label={`${selectedToday ? '移出今日' : '加入今日'}「${task.title}」`}
+              onClick={() => onSetToday(task, !selectedToday)}
+            >
+              <span aria-hidden="true">{selectedToday ? '✓' : '＋'}</span>
+              {selectedToday ? '移出今日' : '加入今日'}
+            </button>
+            <button
+              type="button"
               className="task-item__action"
               disabled={busy}
               aria-label={`编辑任务「${task.title}」`}
@@ -178,6 +199,17 @@ export default function TaskItem({
                 搁置
               </button>
             )}
+            {logEligible ? (
+              <button
+                type="button"
+                className="task-item__action task-item__action--log"
+                disabled={busy}
+                aria-label={`归档任务「${task.title}」到只读日志`}
+                onClick={() => onLog(task)}
+              >
+                归档
+              </button>
+            ) : null}
           </>
         )}
         <button

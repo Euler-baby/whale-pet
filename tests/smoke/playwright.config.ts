@@ -11,6 +11,9 @@ import { defineConfig } from '@playwright/test'
 export default defineConfig({
   testDir: __dirname,
   testMatch: /.*\.spec\.ts$/,
+  // 0.4.0 v2→v3 迁移整套为历史证据；0.5.0 明确不读取/迁移 v3，当前门禁由
+  // task-data-isolation 单测与 v4 smoke 隔离根覆盖。
+  testIgnore: /migration\.spec\.ts$/,
   timeout: 90_000,
   expect: { timeout: 15_000 },
   fullyParallel: false,

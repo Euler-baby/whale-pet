@@ -1,8 +1,8 @@
 /**
  * 系统托盘 · Agent-Main
  *
- * 菜单（docs/05 §2 / docs/23 §5 / 0.4.1）：显示/隐藏、重置窗口位置、设置…、任务清单…、
- * 使用教程…、开机自启（复选框，默认关）、退出。
+ * 菜单（docs/05 §2 / docs/23 §5 / 0.4.1 / 0.4.3 A3）：显示/隐藏、重置窗口位置、
+ * 重试角色交互、设置…、任务清单…、使用教程…、开机自启（复选框，默认关）、退出。
  * - 设置项变化后调用 `refreshTrayMenu()` 重建菜单（菜单未自动刷新）；
  * - 任务数据变化后调用 `refreshTrayTooltip()`：tooltip 显示今日剩余任务数；
  * - 自启在 dev/portable 下 applyAutostart 返回 false：只保存设置，不写 Run 项；
@@ -17,7 +17,7 @@ import type { MenuItemConstructorOptions, NativeImage } from 'electron'
 import { applyAutostart, isAutostartSupported } from './platform/autostart'
 import type { SettingsStore } from './services/settings-store'
 import { broadcastSettings } from './settings-events'
-import { getPetWindow, resetPosition, setVisible } from './windows/pet-window'
+import { getPetWindow, resetPosition, retryRoleInteraction, setVisible } from './windows/pet-window'
 import { createSettingsWindow } from './windows/settings-window'
 import { createTutorialWindow } from './windows/tutorial-window'
 
@@ -93,6 +93,8 @@ function buildMenu(): Menu {
   const template: MenuItemConstructorOptions[] = [
     { label: '显示/隐藏鲸鱼娘', click: toggleVisible },
     { label: '重置窗口位置', click: resetPosition },
+    // 0.4.3 A3：角色命中失效/过期/加载失败时从托盘重试（先结束 A1 session → reload mask → 通知 renderer）
+    { label: '重试角色交互', click: retryRoleInteraction },
     { type: 'separator' },
     { label: '设置…', click: () => deps?.openSettings() },
     { label: '任务清单…', click: () => deps?.openTasks() },

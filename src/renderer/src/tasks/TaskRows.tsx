@@ -20,7 +20,9 @@ interface TaskRowsProps {
   onEdit: (task: Task) => void
   onDelete: (task: Task) => void
   onArchive: (task: Task) => void
+  onLog: (task: Task) => void
   onRestore: (task: Task) => void
+  onSetToday: (task: Task, selected: boolean) => void
 }
 
 export default function TaskRows({
@@ -33,7 +35,9 @@ export default function TaskRows({
   onEdit,
   onDelete,
   onArchive,
+  onLog,
   onRestore,
+  onSetToday,
 }: TaskRowsProps) {
   return (
     <ul className="task-list">
@@ -52,7 +56,9 @@ export default function TaskRows({
           onEdit={onEdit}
           onDelete={onDelete}
           onArchive={onArchive}
+          onLog={onLog}
           onRestore={onRestore}
+          onSetToday={onSetToday}
         />
       ))}
     </ul>

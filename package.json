@@ -1,6 +1,6 @@
 {
   "name": "deepseek-whale-pet",
-  "version": "0.4.2",
+  "version": "0.6.0",
   "private": true,
   "description": "DeepSeek 鲸鱼娘桌宠 —— 本地优先、断网可用的 Windows 桌面学习伙伴",
   "license": "MIT",
@@ -12,17 +12,25 @@
     "pnpm": ">=11"
   },
   "scripts": {
-    "dev": "electron-vite dev",
-    "start": "electron-vite preview",
+    "dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-isolated.ps1 -Mode dev",
+    "dev:raw": "electron-vite dev",
+    "start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-isolated.ps1 -Mode start",
+    "start:raw": "electron-vite preview",
+    "build:native": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-native-helper.ps1",
+    "build:masks": "node scripts/build-hit-masks.cjs",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "lint": "eslint . --max-warnings=0 && prettier --check .",
     "format": "prettier --write .",
     "test": "vitest run --configLoader native",
     "test:watch": "vitest --configLoader native",
-    "build": "pnpm typecheck && electron-vite build",
-    "dist": "pnpm build && electron-builder",
-    "smoke": "playwright test -c tests/smoke/playwright.config.ts",
-    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+    "build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-isolated.ps1 -Mode build",
+    "build:raw": "pnpm build:native && pnpm build:masks && pnpm typecheck && electron-vite build",
+    "dist": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-isolated.ps1 -Mode dist",
+    "smoke": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-isolated.ps1 -Mode smoke",
+    "smoke:raw": "playwright test -c tests/smoke/playwright.config.ts",
+    "check:state": "node scripts/check-state.mjs",
+    "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-isolated.ps1 -Mode verify",
+    "verify:raw": "pnpm check:state && node scripts/test-contract-gate.mjs && pnpm lint && pnpm typecheck && pnpm test && pnpm build:raw"
   },
   "dependencies": {
     "zod": "^4.6.7"

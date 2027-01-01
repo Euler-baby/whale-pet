@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
+import { prepareTaskIsolation } from './task-isolation'
+
 export const test = base.extend<{ petApp: ElectronApplication; petPage: Page }>({
   petApp: async ({ playwright: _playwright }, use) => {
     const profile = await mkdtemp(join(tmpdir(), 'whale-pet-regression-'))
@@ -13,6 +15,7 @@ export const test = base.extend<{ petApp: ElectronApplication; petPage: Page }>(
     }
     env['APPDATA'] = profile
     env['LOCALAPPDATA'] = profile
+    env['WHALE_050_DATA_ROOT'] = prepareTaskIsolation(profile)
     delete env['ELECTRON_RUN_AS_NODE']
     delete env['ELECTRON_RENDERER_URL']
     delete env['WHALE_PET_HIT_TRACE']

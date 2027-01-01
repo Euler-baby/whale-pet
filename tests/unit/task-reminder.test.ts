@@ -314,6 +314,15 @@ describe('宠物窗可见性与免打扰', () => {
 })
 
 describe('紧急任务只更新 HUD', () => {
+  it('仅今日 HUD 范围外的紧急任务到期仍发送提醒', () => {
+    const h = harness([makeTask({ importance: 'urgent', dueAt: BASE })], [], {
+      settings: { hudScope: 'today' },
+    })
+    h.reminder.tick()
+    expect(h.reminderBubbles).toHaveLength(1)
+    expect(h.consumed.at(-1)).toMatchObject({ phase: 'due' })
+  })
+
   it('紧急任务不弹普通气泡，只消费并推送 HUD', () => {
     const h = harness([makeTask({ importance: 'urgent', dueAt: at(18) })])
     h.setNow(at(18))
