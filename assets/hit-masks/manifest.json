@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "generator": "scripts/build-hit-masks.cjs@1",
-  "sourceHash": "226bd249670ad79021007e0d21370e04f5d74e4029944465d4b14748a3f76bff",
+  "sourceHash": "af4434325a04875d88887ddf511f613d26dea3cfd205e2f4fa5602638fb04d11",
   "frames": [
     {
       "id": "pat:0",
